@@ -33,6 +33,25 @@ python3 -m poly_core receipts --since-days 30 --format json
 - `3`: Upstream API or network failure
 - `4`: Success with truncated/partial data (pass `--allow-partial` to return `0`)
 
+## Native Marimo App (Recommended Local / Sandbox / molab)
+
+Both repos include standalone native Marimo apps with PEP 723 inline dependencies (`finder_app.py` and `backtest_app.py`) alongside the legacy Streamlit `scanner.py` entrypoints:
+
+```bash
+# Tab 1: Run Finder as read-only Marimo web app (isolated uv sandbox)
+marimo run --sandbox --port 27181 finder_app.py
+
+# Tab 2: Run Backtest as read-only Marimo web app (isolated uv sandbox)
+marimo run --sandbox --port 27182 backtest_app.py
+
+# Edit interactively / run as script / lint DAG
+marimo edit --sandbox backtest_app.py
+uv run backtest_app.py
+marimo check backtest_app.py
+```
+
+Set `BACKTEST_APP_URL=http://127.0.0.1:27182` (default) to enable 1-click Tab 1 -> Tab 2 auto-run handoff (`?wallet=0x...&autorun=1`).
+
 ## Streamlit Community Cloud Secrets (Optional)
 
 Add in Streamlit Cloud App Settings -> Secrets:

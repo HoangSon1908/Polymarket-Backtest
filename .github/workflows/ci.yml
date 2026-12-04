@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt marimo pytest
+
+      - name: Compile Streamlit entrypoint
+        run: python -m py_compile scanner.py
+
+      - name: Verify headless poly_core (zero streamlit import)
+        run: python -c "import sys, poly_core; assert 'streamlit' not in sys.modules; print('poly_core', poly_core.CORE_VERSION)"
+
+      - name: Lint Marimo app DAG
+        run: marimo check backtest_app.py
+
+      - name: Run core & embedded Marimo pytest
+        run: pytest -q tests/test_poly_core.py backtest_app.py
