@@ -25,6 +25,15 @@ VN_TZ = timezone(timedelta(hours=7))
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 _THREAD_LOCAL = threading.local()
 
+CITY_ALIASES = {
+    "seoul (incheon)": "Seoul",
+    "new york city": "New York",
+    "nyc": "New York",
+    "washington, d.c.": "Washington DC",
+    "washington d.c.": "Washington DC",
+    "sao paulo": "São Paulo",
+}
+
 
 def get_http_session() -> requests.Session:
     """Mỗi thread tái sử dụng 1 HTTP Keep-Alive Session kèm Retry tự động khi gặp 429/5xx."""
@@ -40,7 +49,7 @@ def get_http_session() -> requests.Session:
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry_cfg)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Backtest-Extractor/2.2"})
+        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Backtest-Extractor/2.3"})
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -188,16 +197,20 @@ def resolve_wallet_only(raw_input: str) -> tuple[str, str, str]:
     return resolved_wallet, auto_name, ""
 
 
-def fetch_v2_cursor(endpoint: str, base_params: dict, max_pages: int = 150) -> list[dict]:
-    """Kéo toàn bộ dữ liệu theo chuẩn Polymarket Data API v2 (Cursor-only + chống lặp cursor)."""
-    rows = []
+def fetch_v2_cursor(endpoint: str, base_params: dict, max_pages: int = 150) -> tuple[list[dict], bool]:
+    """
+    Kéo toàn bộ dữ liệu theo chuẩn Polymarket Data API v2 (100% Cursor-only + chống lặp cursor).
+    Trả về: (rows, is_truncated)
+    """
+    rows: list[dict] = []
     params = dict(base_params)
     params["limit"] = min(int(params.get("limit", 500)), 500)
     anchor_keys = [k for k in ("user", "status", "type", "side") if k in params]
     seen_cursors: set[str] = set()
     sess = get_http_session()
+    is_truncated = False
 
-    for _ in range(max_pages):
+    for page_idx in range(max_pages):
         res = sess.get(endpoint, params=params, timeout=20)
         if res.status_code == 429:
             time.sleep(1.5)
@@ -214,16 +227,20 @@ def fetch_v2_cursor(endpoint: str, base_params: dict, max_pages: int = 150) -> l
 
         pagination = payload.get("pagination") or {}
         next_cursor = pagination.get("next_cursor")
-        has_more = pagination.get("has_more", False)
+        has_more = bool(pagination.get("has_more", False))
 
         if not next_cursor or not has_more or next_cursor in seen_cursors:
+            break
+
+        if page_idx == max_pages - 1:
+            is_truncated = True
             break
 
         seen_cursors.add(next_cursor)
         params = {k: base_params[k] for k in anchor_keys}
         params["cursor"] = next_cursor
 
-    return rows
+    return rows, is_truncated
 
 
 def to_epoch(val) -> float:
@@ -242,9 +259,15 @@ def to_epoch(val) -> float:
 
 
 def parse_market_type(title: str) -> str:
-    t = title.lower()
+    t = str(title or "").lower()
     if "temperature" in t:
+        if "lowest" in t:
+            return "WEATHER_LOW"
+        if "highest" in t:
+            return "WEATHER_HIGH"
         return "WEATHER_TEMP"
+    if "up or down" in t and any(k in t for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "xrp")):
+        return "CRYPTO_UPDOWN"
     if "map handicap" in t:
         return "MAP_HANDICAP"
     if "rounds handicap" in t:
@@ -263,11 +286,13 @@ def parse_market_type(title: str) -> str:
 
 
 def parse_tournament(title: str) -> str:
-    t = title.strip()
+    t = str(title or "").strip()
     if "temperature in " in t.lower():
-        m = re.search(r"temperature in ([A-Za-z\s\.]+?)\s+be\b", t, flags=re.IGNORECASE)
+        m = re.search(r"temperature in ([^?]+?)\s+be\b", t, flags=re.IGNORECASE)
         if m:
-            return f"Weather:{m.group(1).strip()}"
+            raw_city = re.sub(r"\s+", " ", m.group(1)).strip()
+            norm_city = CITY_ALIASES.get(raw_city.lower(), raw_city)
+            return f"Weather:{norm_city}"
     if " - " in t:
         parts = [p.strip() for p in t.split(" - ") if p.strip()]
         stage_only_re = re.compile(
@@ -290,6 +315,28 @@ def parse_tournament(title: str) -> str:
     return "Unknown"
 
 
+def build_event_key(row: pd.Series) -> str:
+    """
+    Tạo khóa sự kiện thực để gom cụm (Cluster-Bootstrap & phát hiện đa chân):
+    - Weather: gom theo Thành phố + Ngày đích (bắt toàn bộ multi-bracket).
+    - Khác: ưu tiên event_slug từ API, fallback condition_id.
+    """
+    mtype = str(row.get("market_type") or "")
+    title = str(row.get("title") or "")
+    if mtype.startswith("WEATHER_"):
+        tourney = str(row.get("tournament") or "Weather:Unknown")
+        m_date = re.search(r"\bon\s+([A-Za-z]+\s+\d+)", title, flags=re.IGNORECASE)
+        dt_part = m_date.group(1).strip().lower() if m_date else str(row.get("entry_time_vn") or "")[:10]
+        return f"W|{tourney}|{dt_part}"
+    ev_slug = str(row.get("event_slug") or "").strip().lower()
+    if ev_slug:
+        return f"S|{ev_slug}"
+    cid = str(row.get("condition_id") or "").strip()
+    if cid:
+        return f"C|{cid}"
+    return f"T|{row.get('token_id') or title}"
+
+
 def _collapse_split_merge_group(g: pd.DataFrame) -> pd.Series:
     """Gộp 2 chân (Yes + No) của cùng 1 market SETTLED_SPLIT_MERGE thành 1 vị thế theo condition_id."""
     g_sorted = g.sort_values("true_cost", ascending=False)
@@ -299,6 +346,7 @@ def _collapse_split_merge_group(g: pd.DataFrame) -> pd.Series:
     tot_realized = round(float(g["realized_pnl"].sum()), 2)
     tot_unrealized = round(float(g["unrealized_pnl"].sum()), 2)
     tot_pnl = round(float(g["total_pnl"].sum()), 2)
+    tot_sell_usdc = round(float(g["act_sell_usdc"].sum()), 2)
     roi = round((tot_pnl / tot_cost) * 100.0, 2) if tot_cost > 0.05 else np.nan
 
     b_cnt = int(g["buy_count"].sum())
@@ -333,6 +381,7 @@ def _collapse_split_merge_group(g: pd.DataFrame) -> pd.Series:
     row["realized_pnl"] = tot_realized
     row["unrealized_pnl"] = tot_unrealized
     row["total_pnl"] = tot_pnl
+    row["act_sell_usdc"] = tot_sell_usdc
     row["roi_pct"] = roi
     row["is_win"] = bool(tot_pnl > 0)
     row["buy_count"] = b_cnt
@@ -353,11 +402,11 @@ def build_ai_slim_csv(
     min_whale_cost: float = 0.0,
 ) -> pd.DataFrame:
     """
-    Nén tối đa file CSV cho Gemini (~11-14 tokens/dòng, giảm ~60% so với bản cũ):
-    - Cắt bỏ giây (:SS), xóa month & last_time_vn trùng lặp.
-    - Thay chuỗi hex condition_id bằng mã nhóm ngắn H1, H2... chỉ trên kèo có Hedge 2 đầu.
-    - Xóa hậu tố giải đấu đã tách ở cột tournament & tiền tố boilerplate trong title.
-    - Xuất is_win chuẩn int (1 / 0) từ total_pnl và giữ sell_count để tách giữ đáo hạn vs bán non.
+    Xuất CSV tối ưu hoàn toàn cho AI/Python backtest 4 trục (~14-17 tokens/dòng):
+    - event_id (int 1..K): gom cụm sự kiện thực để chạy Cluster-Bootstrap & kiểm tra đa ô không cần regex.
+    - status (1 ký tự C/R/L/M/O) + sell_count + sell_usdc: tách chuẩn Hold-to-Expiry vs Bán non.
+    - is_win (int 1/0 thuần từ total_pnl đã làm tròn, không bao giờ NaN).
+    - Tách WEATHER_HIGH / WEATHER_LOW và chuẩn hóa tên thành phố/giải đấu cho kiểm định LOGO.
     """
     sub = df.copy()
     if clean_only and "is_backtest_clean" in sub.columns:
@@ -373,6 +422,11 @@ def build_ai_slim_csv(
         return pd.DataFrame()
 
     sub["entry_time_vn"] = sub["entry_time_vn"].astype(str).str.slice(0, 16)
+
+    # Mã sự kiện gom cụm số nguyên 1..K (không NaN)
+    ev_keys = sub["event_key"].astype(str)
+    ev_map = {k: i + 1 for i, k in enumerate(ev_keys.unique())}
+    sub["event_id"] = ev_keys.map(ev_map).astype(int)
 
     hedged_mask = sub["is_hedged"].fillna(False).astype(bool)
     hedged_cids = sub.loc[hedged_mask, "condition_id"].unique()
@@ -395,38 +449,52 @@ def build_ai_slim_csv(
         )
 
     sub["title"] = sub.apply(_compact_title, axis=1)
-    sub["is_win"] = (pd.to_numeric(sub["total_pnl"], errors="coerce").fillna(0.0) > 0).astype(int)
+    sub["status"] = sub["status"].replace({
+        "CLOSED": "C",
+        "REDEEMABLE": "R",
+        "REDEEMABLE_LOST": "L",
+        "MERGEABLE": "M",
+        "OPEN": "O",
+    })
     sub["record_type"] = sub["record_type"].replace({
         "SETTLED_CLOB": "CLOB",
         "SETTLED_SPLIT_MERGE": "SM",
         "SETTLED_ESTIMATED": "EST",
     })
     sub["avg_price"] = sub["avg_price"].round(3)
+    sub["sell_usdc"] = pd.to_numeric(sub["act_sell_usdc"], errors="coerce").fillna(0.0).round(2)
+    sub["is_win"] = (pd.to_numeric(sub["total_pnl"], errors="coerce").fillna(0.0) > 0).astype(int)
 
     keep_cols = [
-        "entry_time_vn", "record_type", "hedge_id", "title", "outcome",
-        "market_type", "tournament", "avg_price", "true_cost", "total_pnl",
-        "is_win", "buy_count", "sell_count", "accum_hours", "hold_hours",
+        "entry_time_vn", "status", "record_type", "event_id", "hedge_id",
+        "title", "outcome", "market_type", "tournament",
+        "avg_price", "true_cost", "total_pnl", "is_win",
+        "buy_count", "sell_count", "sell_usdc", "accum_hours", "hold_hours",
     ]
     return sub[[c for c in keep_cols if c in sub.columns]].reset_index(drop=True)
 
 
-def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str) -> str:
+def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncated: bool = False) -> str:
     """
-    Tạo bản tóm tắt kiểm toán định lượng (~500-600 tokens) gồm:
-    - Thống kê tổng hợp, Z-score trọng số vốn & PnL_exTop5 (chống lệ thuộc kèo độc đắc).
-    - Kiểm định phân tách thời gian Out-of-Sample (70% đầu vs 30% gần nhất) chống overfit.
-    - Phân phối theo Tháng, Dải giá, Quy mô vốn ví gốc, Market Type & Top Giải đấu.
+    Tạo bản tóm tắt kiểm toán định lượng (~550-650 tokens):
+    - Z-score gom cụm theo event_key (Z_clust) chống thổi phồng do đa ô / đa kèo cùng sự kiện.
+    - ZeroSell% trên tập khớp Activity (đối chiếu Lưới 2 Finder) + PnL_exTop5 + 70/30 OOS.
+    - Dải quy mô vốn (size_band) tự động thích ứng theo median vốn ví gốc.
     """
     clean = df[df["is_backtest_clean"]].copy() if "is_backtest_clean" in df.columns else df.copy()
     if clean.empty:
         return f"AUDIT SUMMARY | {label} ({wallet}): Không có dữ liệu kèo đã tất toán."
 
-    def _calc_z(sub: pd.DataFrame) -> float:
+    def _calc_z_clust(sub: pd.DataFrame) -> float:
         p = sub["avg_price"].clip(0.02, 0.98)
         c = sub["true_cost"].clip(lower=0.0)
-        var_sum = float(((c ** 2) * (1.0 - p) / p).sum())
-        return float(sub["total_pnl"].sum()) / np.sqrt(var_sum) if var_sum > 0 else 0.0
+        tmp = pd.DataFrame({
+            "ev": sub["event_key"].values,
+            "std": (c * np.sqrt((1.0 - p) / p)).values,
+        })
+        grp_std = tmp.groupby("ev", sort=False)["std"].sum()
+        denom = float(np.sqrt((grp_std ** 2).sum()))
+        return float(sub["total_pnl"].sum()) / denom if denom > 0 else 0.0
 
     def _agg_table(sub: pd.DataFrame, group_col: str, top_n: int = 8) -> str:
         g = (
@@ -454,22 +522,35 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str) -> str:
         bins=[-0.01, 0.35, 0.50, 0.60, 0.85, 1.01],
         labels=["<35c", "35-50c", "50-60c", "60-85c", ">85c"],
     )
-    clean["size_band"] = pd.cut(
-        clean["true_cost"],
-        bins=[-1, 400, 2000, 10000, 20000, 1e9],
-        labels=["<400", "400-2k", "2k-10k", "10k-20k", ">20k"],
-    )
+
+    med_cost = float(clean["true_cost"].median())
+    if med_cost < 200.0:
+        clean["size_band"] = pd.cut(
+            clean["true_cost"],
+            bins=[-1, 10, 50, 150, 500, 1e9],
+            labels=["<10", "10-50", "50-150", "150-500", ">500"],
+        )
+    else:
+        clean["size_band"] = pd.cut(
+            clean["true_cost"],
+            bins=[-1, 400, 2000, 10000, 20000, 1e9],
+            labels=["<400", "400-2k", "2k-10k", "10k-20k", ">20k"],
+        )
 
     tot_vol = float(clean["true_cost"].sum())
     tot_pnl = float(clean["total_pnl"].sum())
-    z_all = _calc_z(clean)
+    z_clust = _calc_z_clust(clean)
+    n_events = int(clean["event_key"].nunique())
     top5_pnl = float(clean.nlargest(5, "total_pnl")["total_pnl"].sum())
     ex_top5 = tot_pnl - top5_pnl
     med_accum = float(clean["accum_hours"].median())
     med_hold = float(clean["hold_hours"].median())
     hedge_share = float(clean.loc[clean["is_hedged"], "true_cost"].sum()) / max(tot_vol, 1.0) * 100.0
 
-    # Phân tách thời gian Out-of-Sample (70% đầu vs 30% gần nhất)
+    act_matched = clean[(clean["buy_count"] + clean["sell_count"] + clean["split_count"] + clean["merge_count"]) > 0]
+    zs_pct = float((act_matched["sell_count"] == 0).mean() * 100.0) if not act_matched.empty else 0.0
+    act_cov = len(act_matched) / max(len(clean), 1) * 100.0
+
     split_idx = int(len(clean) * 0.7)
     if split_idx >= 5 and (len(clean) - split_idx) >= 5:
         is_df = clean.iloc[:split_idx]
@@ -478,25 +559,29 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str) -> str:
             f"[Kiểm định Thời gian 70/30 OOS]\n"
             f"  - In-Sample (70% đầu, N={len(is_df)}): WR={is_df['is_win'].mean()*100:.1f}%, "
             f"Vol=${is_df['true_cost'].sum():,.0f}, PnL=${is_df['total_pnl'].sum():+,.1f} "
-            f"(ROI {is_df['total_pnl'].sum()/max(is_df['true_cost'].sum(),1)*100:+.1f}%, Z={_calc_z(is_df):.2f})\n"
+            f"(ROI {is_df['total_pnl'].sum()/max(is_df['true_cost'].sum(),1)*100:+.1f}%, Z_clust={_calc_z_clust(is_df):.2f})\n"
             f"  - Out-of-Sample (30% gần nhất, N={len(oos_df)}): WR={oos_df['is_win'].mean()*100:.1f}%, "
             f"Vol=${oos_df['true_cost'].sum():,.0f}, PnL=${oos_df['total_pnl'].sum():+,.1f} "
-            f"(ROI {oos_df['total_pnl'].sum()/max(oos_df['true_cost'].sum(),1)*100:+.1f}%, Z={_calc_z(oos_df):.2f})\n"
+            f"(ROI {oos_df['total_pnl'].sum()/max(oos_df['true_cost'].sum(),1)*100:+.1f}%, Z_clust={_calc_z_clust(oos_df):.2f})\n"
         )
     else:
         oos_line = ""
 
+    trunc_banner = "⚠️ WARNING: Dữ liệu chạm trần phân trang (TRUNCATED) — cẩn trọng khi đánh giá lịch sử cũ.\n" if is_truncated else ""
+
     return (
         f"AUDIT SUMMARY | {label} ({wallet})\n"
-        f"Clean: N={len(clean)}, WR={clean['is_win'].mean()*100:.1f}%, AvgP={clean['avg_price'].mean()*100:.1f}c, "
-        f"Vol=${tot_vol:,.0f}, PnL=${tot_pnl:+,.2f} (ROI {tot_pnl/max(tot_vol,1)*100:+.2f}%), Z={z_all:.2f}\n"
-        f"Risk: PnL_exTop5=${ex_top5:+,.2f}, HedgeVol={hedge_share:.1f}%, MedAccum={med_accum:.1f}h, MedHold={med_hold:.1f}h\n"
+        f"{trunc_banner}"
+        f"Clean: N={len(clean)} ({n_events} events), WR={clean['is_win'].mean()*100:.1f}%, AvgP={clean['avg_price'].mean()*100:.1f}c, "
+        f"Med$=${med_cost:,.1f}, Vol=${tot_vol:,.0f}, PnL=${tot_pnl:+,.2f} (ROI {tot_pnl/max(tot_vol,1)*100:+.2f}%), Z_clust={z_clust:.2f}\n"
+        f"Risk: PnL_exTop5=${ex_top5:+,.2f}, ZeroSell={zs_pct:.1f}% (ActCov {act_cov:.0f}%), "
+        f"HedgeVol={hedge_share:.1f}%, MedAccum={med_accum:.1f}h, MedHold={med_hold:.1f}h\n"
         f"{oos_line}"
         f"[Theo Tháng]\n{_agg_table(clean, 'month', 6)}\n"
         f"[Theo Dải Giá]\n{_agg_table(clean, 'price_band', 5)}\n"
         f"[Theo Quy Mô Vốn Ví Gốc]\n{_agg_table(clean, 'size_band', 5)}\n"
         f"[Theo Market Type]\n{_agg_table(clean, 'market_type', 8)}\n"
-        f"[Top Giải Đấu]\n{_agg_table(clean, 'tournament', 8)}"
+        f"[Top Giải Đấu / Thành Phố]\n{_agg_table(clean, 'tournament', 8)}"
     )
 
 
@@ -505,28 +590,33 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     w = wallet.strip()
     statuses = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE", "OPEN")
 
-    def _pull_pos(st_val: str) -> list[dict]:
-        batch = fetch_v2_cursor(POSITIONS_URL, {"user": w, "status": st_val, "limit": 500}, max_pages=120)
+    def _pull_pos(st_val: str) -> tuple[list[dict], bool]:
+        batch, tr = fetch_v2_cursor(POSITIONS_URL, {"user": w, "status": st_val, "limit": 500}, max_pages=120)
         for item in batch:
             item["_queried_status"] = st_val
-        return batch
+        return batch, tr
 
-    # Chạy song song 5 luồng status + 1 luồng activity cùng lúc
     with ThreadPoolExecutor(max_workers=6) as pool:
         pos_futures = [pool.submit(_pull_pos, st_val) for st_val in statuses]
         act_future = pool.submit(fetch_v2_cursor, ACTIVITY_URL, {"user": w, "limit": 500}, 150)
 
-        raw_positions = []
+        raw_positions: list[dict] = []
+        pos_truncated = False
         for fut in pos_futures:
-            raw_positions.extend(fut.result())
-        act_rows = act_future.result()
+            batch, tr = fut.result()
+            raw_positions.extend(batch)
+            pos_truncated = pos_truncated or tr
+        act_rows, act_truncated = act_future.result()
+
+    is_truncated = pos_truncated or act_truncated
 
     if not raw_positions:
         return pd.DataFrame(), {
             "volume": 0.0, "pnl": 0.0, "markets": 0, "roi_pct": 0.0,
             "clean_volume": 0.0, "clean_pnl": 0.0, "clean_markets": 0,
             "clean_roi_pct": 0.0, "clean_winrate": 0.0, "clean_trades": 0,
-            "detected_profile_name": "",
+            "detected_profile_name": "", "is_truncated": is_truncated,
+            "pos_truncated": pos_truncated, "act_truncated": act_truncated,
         }
 
     detected_profile_name = ""
@@ -550,10 +640,11 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     df["status"] = col(df, ["status", "_queried_status"], "CLOSED").astype(str).str.upper()
     df["condition_id"] = col(df, ["condition_id"], "").astype(str).str.strip()
     df["token_id"] = col(df, ["token_id", "asset", "asset_id"], "").astype(str).str.strip()
+    df["event_slug"] = col(df, ["event_slug", "eventSlug"], "").astype(str).str.strip()
     df["title"] = col(df, ["title", "question"], "").astype(str).str.strip()
     df["outcome"] = col(df, ["outcome"], "").astype(str).str.strip()
 
-    # Dedup theo token_id (không ghép status để tránh nhân đôi nếu vị thế đổi trạng thái lúc kéo đa luồng)
+    # Dedup theo token_id (không ghép status để tránh nhân đôi khi vị thế đổi trạng thái lúc kéo đa luồng)
     df["_st_prio"] = np.where(df["status"] == "OPEN", 1, 0)
     df = df.sort_values("_st_prio", ascending=True)
     dedup_key = np.where(
@@ -785,6 +876,7 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     df["realized_pnl"] = df["realized_pnl"].round(2)
     df["unrealized_pnl"] = df["unrealized_pnl"].round(2)
     df["total_pnl"] = (df["realized_pnl"] + df["unrealized_pnl"]).round(2)
+    df["act_sell_usdc"] = df["act_sell_usdc"].round(2)
 
     # Luôn tính is_win thuần theo total_pnl đã làm tròn, không ép cứng theo status
     df["is_win"] = df["total_pnl"] > 0
@@ -810,7 +902,7 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
         ),
     )
 
-    # Lọc dust < $10 khi gắn nhãn Hedge 2 đầu
+    # Lọc dust < $10 khi gắn nhãn Hedge 2 đầu trên cùng condition_id
     cid_outcomes = (
         df[(df["condition_id"] != "") & (df["true_cost"] >= 10.0)]
         .groupby("condition_id")["outcome"]
@@ -820,6 +912,7 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     df["is_hedged"] = df["condition_id"].isin(hedged_set)
     df["market_type"] = df["title"].apply(parse_market_type)
     df["tournament"] = df["title"].apply(parse_tournament)
+    df["event_key"] = df.apply(build_event_key, axis=1)
 
     # Gộp 2 chân SPLIT/MERGE theo condition_id (Cách C)
     sm_mask = (df["record_type"] == "SETTLED_SPLIT_MERGE") & (df["condition_id"] != "")
@@ -842,10 +935,10 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     cols = [
         "entry_time_vn", "last_time_vn", "month", "status",
         "record_type", "is_backtest_clean", "is_clob_only", "cost_source",
-        "condition_id", "token_id", "title", "outcome",
+        "event_key", "condition_id", "token_id", "title", "outcome",
         "market_type", "tournament", "is_hedged",
         "avg_price", "true_cost", "realized_pnl", "unrealized_pnl", "total_pnl", "roi_pct", "is_win",
-        "buy_count", "sell_count", "split_count", "merge_count",
+        "buy_count", "sell_count", "act_sell_usdc", "split_count", "merge_count",
         "avg_clip_usdc", "accum_hours", "hold_hours", "exit_style",
     ]
     out_df = df[cols].copy()
@@ -867,12 +960,13 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
         "clean_volume": clean_vol, "clean_pnl": clean_pnl, "clean_markets": clean_mkts,
         "clean_roi_pct": clean_roi, "clean_winrate": clean_wr, "clean_trades": int(len(clean_sub)),
         "detected_profile_name": detected_profile_name,
+        "is_truncated": is_truncated, "pos_truncated": pos_truncated, "act_truncated": act_truncated,
     }
     return out_df, summary
 
 
 # ======================== UI ========================
-st.title("🧬 Polymarket Backtest Extractor")
+st.title("🧬 Polymarket Backtest Extractor (v2.3 AI-Optimized)")
 
 col_w, col_n = st.columns([2.2, 1.3])
 wallet_input = col_w.text_input("Địa chỉ ví (0x...) hoặc @username", value=DEFAULT_WALLET)
@@ -882,7 +976,7 @@ opt_c1, opt_c2, opt_c3 = st.columns([1.2, 1.0, 1.0])
 ai_clean_only = opt_c1.checkbox("Bản AI: Chỉ kèo đã tất toán", value=True)
 ai_months_opt = opt_c2.selectbox(
     "Phạm vi tháng (AI)",
-    options=[2, 1, 3, 0],
+    options=[0, 2, 1, 3],
     format_func=lambda m: "Toàn bộ lịch sử" if m == 0 else f"{m} tháng gần nhất",
 )
 ai_min_cost = opt_c3.number_input("Min vốn ví gốc ($)", min_value=0, value=0, step=100)
@@ -930,6 +1024,17 @@ if "backtest_pack" in st.session_state:
     if ledger_df.empty:
         st.warning(f"Không có dữ liệu cho ví `{resolved_wallet}`.")
     else:
+        if summary.get("is_truncated"):
+            parts = []
+            if summary.get("pos_truncated"):
+                parts.append("Positions (>60k dòng/trạng thái)")
+            if summary.get("act_truncated"):
+                parts.append("Activity (>75k giao dịch)")
+            st.warning(
+                f"⚠️ **Cảnh báo cắt cụt (Truncation):** Ví quá dày, API đã chạm trần phân trang ở "
+                f"**{' & '.join(parts)}**. Các kèo cũ có thể thiếu `buy_count`/`sell_count`."
+            )
+
         final_label = sanitize_filename_part(custom_name_input) or auto_name
         ai_df = build_ai_slim_csv(
             ledger_df,
@@ -964,7 +1069,7 @@ if "backtest_pack" in st.session_state:
 
         dl1, dl2 = st.columns(2)
         dl1.download_button(
-            label=f"⚡ TẢI CSV SIÊU GỌN CHO AI ({final_label}_ai.csv)",
+            label=f"⚡ TẢI CSV AI-OPTIMIZED ({final_label}_ai.csv)",
             data=ai_bytes,
             file_name=f"{final_label}_ai.csv",
             mime="text/csv",
@@ -980,6 +1085,11 @@ if "backtest_pack" in st.session_state:
             use_container_width=True,
         )
 
-        with st.expander("📋 Copy tóm tắt ~550 tokens (Dán hỏi Gemini nhanh không cần tải CSV)", expanded=True):
-            digest_txt = build_ai_prompt_digest(ledger_df, resolved_wallet, final_label)
+        with st.expander("📋 Copy tóm tắt ~600 tokens (Dán hỏi Gemini nhanh không cần tải CSV)", expanded=True):
+            digest_txt = build_ai_prompt_digest(
+                ledger_df,
+                resolved_wallet,
+                final_label,
+                is_truncated=bool(summary.get("is_truncated", False)),
+            )
             st.code(digest_txt, language="text")
