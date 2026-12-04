@@ -64,6 +64,12 @@ jobs:
           assert scanner.analyze_clob_samples([ms(0.50, 0.495, 0.62, 0.64, 0.65) for _ in range(5)])["execution_class"] == "LATENCY_SNIPER"
           assert scanner.analyze_clob_samples([ms(0.45, 0.48, 0.46, 0.46, 0.46) for _ in range(5)])["execution_class"] == "PASSIVE_MAKER"
 
+          # 2B. STATUS_PRIORITY token-only dedup + Taker fee drag in LogG
+          dup_df = scanner.build_ledger([mk(0, status="OPEN", token_id="tok_dup", realized_pnl=0.0), mk(0, status="CLOSED", token_id="tok_dup", realized_pnl=50.0)], [], sells_complete=True)
+          assert len(dup_df) == 1 and dup_df.iloc[0]["status"] == "CLOSED"
+          win_df = scanner.build_ledger([mk(i, realized_pnl=40.0) for i in range(25)], [], sells_complete=True)
+          assert scanner.audit_metrics(win_df, iters=100, fee_rate=0.05)["fu"]["shrunk_g"] < scanner.audit_metrics(win_df, iters=100, fee_rate=0.01)["fu"]["shrunk_g"]
+
           # 3. Streamlit AppTest headless boot
           at = AppTest.from_file("scanner.py", default_timeout=20)
           at.run()

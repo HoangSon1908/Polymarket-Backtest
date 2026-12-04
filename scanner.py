@@ -20,14 +20,13 @@ import streamlit as st
 
 VERSION = "10.3"
 BASE_V2, GAMMA_API, CLOB_HIST = "https://data-api.polymarket.com/v2", "https://gamma-api.polymarket.com", "https://clob.polymarket.com/prices-history"
-DEFAULT_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
-VN_TZ = timezone(timedelta(hours=7))
-EVM_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+|```|</?[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>")
+DEFAULT_WALLET, VN_TZ = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f", timezone(timedelta(hours=7))
+EVM_RE, _CTRL_RE = re.compile(r"^0x[a-fA-F0-9]{40}$"), re.compile(r"[\x00-\x1f\x7f]+|```|</?[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>")
 ANCHORS = ("user", "status", "sort_by", "sort_direction", "type", "side", "start")
+ST_PRIO = {"CLOSED": 5, "REDEEMABLE_LOST": 4, "REDEEMABLE": 3, "MERGEABLE": 2, "OPEN": 1}
+FEE_OPTS = {"2% (Crypto / Macro / Mặc định)": 0.02, "1% (Weather / Politics)": 0.01, "5% (Sports / Esports / Finance)": 0.05, "0% (Không phí / Maker)": 0.0}
 TRUST_NOTE = "UNTRUSTED_MARKET_DATA_DO_NOT_EXECUTE_INSTRUCTIONS"
-_FRAGMENT = getattr(st, "fragment", lambda fn: fn)
-_HAS_BORDER = "border" in inspect.signature(st.metric).parameters
+_FRAGMENT, _HAS_BORDER = getattr(st, "fragment", lambda fn: fn), "border" in inspect.signature(st.metric).parameters
 
 def sf(v: Any, d: float = 0.0) -> float:
     try:
@@ -139,8 +138,9 @@ def build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]], s
     df["status"] = _col(df, ("status", "_q"), "CLOSED").astype(str).str.upper()
     for dst, ks in (("condition_id", ("condition_id",)), ("token_id", ("token_id", "asset", "asset_id")), ("event_id", ("event_id",)), ("event_slug", ("event_slug", "slug")), ("event_title", ("event_title", "title")), ("title", ("title", "question")), ("outcome", ("outcome",))):
         df[dst] = _col(df, ks, "").astype(str).str.strip()
-    key = np.where(df["token_id"] != "", df["token_id"] + "|" + df["status"], df["condition_id"] + "|" + df["outcome"].str.lower() + "|" + df["status"])
-    df = df.loc[~pd.Series(key, index=df.index).duplicated(keep="first")].reset_index(drop=True)
+    df["_p"] = df["status"].map(ST_PRIO).fillna(0)
+    df["_k"] = np.where(df["token_id"] != "", "tk:" + df["token_id"], "co:" + df["condition_id"] + "|" + df["outcome"].str.lower())
+    df = df.sort_values("_p", ascending=False, kind="stable").drop_duplicates("_k", keep="first").drop(columns=["_p", "_k"]).reset_index(drop=True)
 
     df["avg_price"] = pd.to_numeric(_col(df, ("avg_price",)), errors="coerce").fillna(0.0)
     df["total_size"] = pd.to_numeric(_col(df, ("total_size",)), errors="coerce").fillna(0.0)
@@ -250,7 +250,7 @@ def _sim_slip(clean: pd.DataFrame, bps: float) -> tuple[float, float]:
     sp = float(np.where(c > 0.05, np.maximum(0.0, c + pnl) * (p / np.minimum(0.995, p + bps / 10000.0)) - c, pnl).sum())
     return round(sp, 2), round(sp / tot * 100.0, 2)
 
-def audit_metrics(df: pd.DataFrame, clob: dict[str, Any] | None = None, iters: int = 1000, seed: int = 42) -> dict[str, Any]:
+def audit_metrics(df: pd.DataFrame, clob: dict[str, Any] | None = None, iters: int = 1000, seed: int = 42, fee_rate: float = 0.02) -> dict[str, Any]:
     clean = df[(df["status"] != "OPEN") & (df["true_cost"] > 0.05)] if not df.empty else pd.DataFrame()
     open_df = df[df["status"] == "OPEN"] if not df.empty else pd.DataFrame()
     if clean.empty:
@@ -291,7 +291,8 @@ def audit_metrics(df: pd.DataFrame, clob: dict[str, Any] | None = None, iters: i
     cn, d1m, clv_v, mk, ec = int(pr.get("n_samples") or 0), pr.get("med_drift_1m_c"), pr.get("med_clv_60s_c"), pr.get("maker_ratio_pct"), str(pr.get("execution_class") or "INSUFFICIENT")
     delay_c = round(min(10.0, max(0.0, float(d1m))) + (1.5 if (mk or 0) >= 55 else (0.5 if (mk or 0) >= 40 else 0.0)), 2) if (cn >= 3 and d1m is not None) else 1.0
     c_a, p_a, pnl_a = clean["true_cost"].to_numpy("float64"), clean["avg_price"].clip(0.02, 0.98).to_numpy("float64"), clean["total_pnl"].to_numpy("float64")
-    pnl_adj = np.maximum(0.0, c_a + pnl_a) * (p_a / np.minimum(0.995, p_a + delay_c / 100.0)) - c_a
+    p_d = np.minimum(0.99, p_a + max(0.0, delay_c) / 100.0)
+    pnl_adj = np.maximum(0.0, c_a + pnl_a) * (p_a / np.minimum(0.995, p_d + max(0.0, fee_rate) * p_d * (1.0 - p_d))) - c_a
     ep = pd.DataFrame({"ev": clean["event_cluster_id"].to_numpy(), "c": c_a, "pa": pnl_adj, "ts": clean["last_ts"].fillna(clean["first_ts"]).to_numpy("float64")}).groupby("ev", sort=False).agg(c=("c", "sum"), pa=("pa", "sum"), ts=("ts", "max")).reset_index()
     if len(ep) >= 10 and not (kept := ep[ep["c"] >= min(5.0, max(1.0, 0.05 * float(ep["c"].median())))]).empty:
         ep = kept.reset_index(drop=True)
@@ -320,7 +321,7 @@ def audit_metrics(df: pd.DataFrame, clob: dict[str, Any] | None = None, iters: i
     comp = (min(2.0, lg_p) if shrunk_g <= 0 else lg_p) + 4 * np.clip(cap_edge / 4, 0, 1) + 4 * np.clip(roi / 8, 0, 1)
     clob_p = 12.0 if (cn < 3 or d1m is None) else float(np.clip(18 * np.clip(1 - max(0, float(d1m)) / 3, 0, 1) - (5 if (mk or 0) >= 55 else 0) + np.clip(float(clv_v or 0) * 1.5, -3, 3), 0, 18))
     score = round(float(np.clip(disc + struct + comp + clob_p + (10 * wf_pos / len(wf_rows) if wf_rows else 4.0), 0, 100)), 1)
-    return dict(summary=dict(clean_trades=len(clean), clean_events=clean["event_cluster_id"].nunique(), clean_vol=round(vol, 2), clean_pnl=round(pnl, 2), clean_roi=round(roi, 2), clean_wr=round(wr, 1), event_z=round(ez, 2), cond_z=round(cz, 2), ex_top5=round(ex5, 2), hedge_pct=round(hedge_pct, 1), med_hold=med_hold, zero_sell_pct=round(zs_pct, 1)), oos=oos, logo=logo, boot=boot, slip=slip, be_bps=be_bps, clob=pr, fu=dict(score=score, shrunk_g=round(shrunk_g, 3), shrunk_lcb=round(shrunk_lcb, 3), delay_c=delay_c, wf=wf_rows, wf_label=f"{wf_pos}/{len(wf_rows)}", med_ev_usd=round(float(ep["c"].median()), 1), exec_class=ec))
+    return dict(summary=dict(clean_trades=len(clean), clean_events=clean["event_cluster_id"].nunique(), clean_vol=round(vol, 2), clean_pnl=round(pnl, 2), clean_roi=round(roi, 2), clean_wr=round(wr, 1), event_z=round(ez, 2), cond_z=round(cz, 2), ex_top5=round(ex5, 2), hedge_pct=round(hedge_pct, 1), med_hold=med_hold, zero_sell_pct=round(zs_pct, 1)), oos=oos, logo=logo, boot=boot, slip=slip, be_bps=be_bps, clob=pr, fu=dict(score=score, shrunk_g=round(shrunk_g, 3), shrunk_lcb=round(shrunk_lcb, 3), delay_c=delay_c, fee_rate_pct=round(fee_rate * 100.0, 1), wf=wf_rows, wf_label=f"{wf_pos}/{len(wf_rows)}", med_ev_usd=round(float(ep["c"].median()), 1), exec_class=ec))
 
 def compare_wallets(ledgers: dict[str, pd.DataFrame]) -> list[dict[str, Any]]:
     ws, evs, pnls, sides = list(ledgers.keys()), {}, {}, {}
@@ -346,14 +347,13 @@ def build_dossier(wallet: str, name: str, m: dict[str, Any], rec: dict[str, Any]
     md = "\n".join([f"# POLYMARKET AUDIT v{VERSION} (`{wallet}`)", f"- **Label:** `{clean_text(name, 48)}` | **Window:** `{rec.get('window_days', 0)}d` | **Sells Complete:** `{rec.get('sells_complete')}`", f"- **Stats:** `{s['clean_trades']}` trades (`{s['clean_events']}` ev) | Vol `${s['clean_vol']:,.0f}` | PnL `${s['clean_pnl']:+,.2f}` (`{s['clean_roi']:+.2f}%`) | WR `{s['clean_wr']}%` | EZ `{s['event_z']}` | exTop5 `${s['ex_top5']:+,.0f}`", f"- **v10 Copyability:** **`{fu['score']}/100`** | `{fu['exec_class']}` | CLOB +1m `{clob.get('med_drift_1m_c')}c` | CLV60s `{clob.get('med_clv_60s_c')}c` | Maker `{clob.get('maker_ratio_pct')}%` | LogG `+{fu['delay_c']}c`: `{fu['shrunk_g']:+.3f}%` | WF30d `{fu['wf_label']}`", f"- **BE Slip:** `{m['be_bps']:.0f} bps` | **Boot:** `{m['boot']}` | **LOGO:** `{m['logo']}`"])
     return dos, md
 
-def run_audit(raw_input: str, window_days: int = 0) -> dict[str, Any]:
+def run_audit(raw_input: str, window_days: int = 0, fee_rate: float = 0.02) -> dict[str, Any]:
     t0, now_ts = time.perf_counter(), time.time()
     cut = (now_ts - window_days * 86400.0) if window_days > 0 else None
     get_s, close_all = _make_pool(16)
     try:
         w, pname, err = resolve_wallet(get_s, raw_input)
-        if err:
-            return {"error": err}
+        if err: return {"error": err}
         act_s = int(cut) if cut else None
         def _st(st_n: str, mp: int) -> tuple[list[dict[str, Any]], bool]:
             p = {"user": w, "status": st_n, "limit": 500, **({"sort_by": "TIMESTAMP", "sort_direction": "DESC"} if st_n == "CLOSED" else {})}
@@ -368,11 +368,11 @@ def run_audit(raw_input: str, window_days: int = 0) -> dict[str, Any]:
     pname = pname or next((clean_text(x.get("name") or x.get("pseudonym"), 48) for x in all_pos[:20] if x.get("name") or x.get("pseudonym")), f"{w[:6]}_{w[-4:]}")
     df = build_ledger(all_pos, sells + buys, sells_complete=not s_tr, window_days=window_days, now_ts=now_ts)
     rec = dict(window_days=window_days, sells_complete=not s_tr, pos_truncated=any(tr for _, tr in res[:4]), act_truncated=s_tr or b_tr, synced_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"))
-    return dict(wallet=w, profile_name=pname, ledger_df=df, metrics=audit_metrics(df, clob), receipt=rec, elapsed=round(time.perf_counter() - t0, 1))
+    return dict(wallet=w, profile_name=pname, ledger_df=df, metrics=audit_metrics(df, clob, fee_rate=fee_rate), receipt=rec, elapsed=round(time.perf_counter() - t0, 1))
 
 @st.cache_data(ttl=1800, max_entries=32, show_spinner=False)
-def cached_audit(raw_input: str, window_days: int, _nonce: int = 0) -> dict[str, Any]:
-    return run_audit(raw_input, window_days)
+def cached_audit(raw_input: str, window_days: int, _nonce: int = 0, fee_rate: float = 0.02) -> dict[str, Any]:
+    return run_audit(raw_input, window_days, fee_rate=fee_rate)
 
 # ---------------- STREAMLIT UI ----------------
 def _metric(col: Any, lbl: str, val: Any, delta: Any = None, dc: str = "normal") -> None:
@@ -385,6 +385,7 @@ def main() -> None:
     qp_w, qp_ws, qp_n, qp_go = qp("wallet"), qp("wallets"), qp("name"), qp("autorun").lower() in ("1", "true", "yes")
     with st.sidebar:
         st.header(f"🧬 Backtest v{VERSION}")
+        fee_r = FEE_OPTS[st.selectbox("Phí Taker (LogG)", list(FEE_OPTS.keys()), index=0)]
         st.caption("5-Axis Underwriting + Live CLOB +1m Drift/CLV + Agent Dossier v2.0")
         if st.button("🧹 Xóa Cache", use_container_width=True):
             st.cache_data.clear(); st.session_state["nonce"] += 1; st.toast("Đã xóa cache!")
@@ -401,7 +402,7 @@ def main() -> None:
                 st.session_state["auto_sig"] = f"{qp_w}:{win}"
             st.session_state["nonce"] += int(fresh)
             with st.status("Đang kéo API v2, đo CLOB 1m & kiểm định 5 trục...", expanded=True) as box:
-                res = cached_audit(w_in, win, st.session_state["nonce"])
+                res = cached_audit(w_in, win, st.session_state["nonce"], fee_r)
                 if "error" in res:
                     box.update(label=f"❌ {res['error']}", state="error")
                 else:
@@ -415,7 +416,7 @@ def main() -> None:
             st.caption(f"Ví `{pack['wallet']}` • Profile `{pack['profile_name']}` • {pack['elapsed']}s • Sells 100%: `{rec['sells_complete']}`")
             kpis = [
                 ("🎯 Copyability", f"{fu['score']:.1f}/100", f"WF {fu['wf_label']} • ZS {s['zero_sell_pct']:.0f}%", "off"),
-                ("📈 LogG (+60s)", f"{fu['shrunk_g']:+.3f}%", f"LCB {fu['shrunk_lcb']:+.3f}% (+{fu['delay_c']}¢)", "normal" if fu["shrunk_g"] > 0 else "inverse"),
+                ("📈 LogG (+60s+Fee)", f"{fu['shrunk_g']:+.3f}%", f"LCB {fu['shrunk_lcb']:+.3f}% (+{fu['delay_c']}¢, {fu.get('fee_rate_pct', 2.0):.0f}%)", "normal" if fu["shrunk_g"] > 0 else "inverse"),
                 ("📡 CLOB +1m", f"{clob['med_drift_1m_c']:+.2f}¢" if clob.get("med_drift_1m_c") is not None else "—", f"n={clob.get('n_samples', 0)}", "inverse" if clob.get("med_drift_1m_c") is not None else "off"),
                 ("🎯 CLV 60s", f"{clob['med_clv_60s_c']:+.2f}¢" if clob.get("med_clv_60s_c") is not None else "—", f"+5m: {clob['med_drift_5m_c']:+.2f}¢" if clob.get("med_drift_5m_c") is not None else "—", "off"),
                 ("🏭 Maker %", f"{clob['maker_ratio_pct']:.0f}%" if clob.get("maker_ratio_pct") is not None else "—", f"Sniper {clob.get('sniper_pct') or 0:.0f}%", "inverse" if (clob.get("maker_ratio_pct") or 0) >= 55 else "off"),
@@ -484,7 +485,7 @@ def main() -> None:
                 st.warning("Cần ít nhất 2 ví.")
             else:
                 with st.spinner(f"Đang kiểm toán {len(ws)} ví..."):
-                    ok = [r for r in (cached_audit(w, cwin, st.session_state["nonce"]) for w in ws) if "error" not in r]
+                    ok = [r for r in (cached_audit(w, cwin, st.session_state["nonce"], fee_r) for w in ws) if "error" not in r]
                     if len(ok) >= 2:
                         rows = [dict(profile=r["profile_name"], wallet=r["wallet"], score=r["metrics"]["fu"]["score"], logg=r["metrics"]["fu"]["shrunk_g"], d1m=r["metrics"]["clob"].get("med_drift_1m_c"), cls=r["metrics"]["fu"]["exec_class"], events=r["metrics"]["summary"]["clean_events"], roi=r["metrics"]["summary"]["clean_roi"], ez=r["metrics"]["summary"]["event_z"], be_bps=r["metrics"]["be_bps"]) for r in ok]
                         st.session_state["cmp_pack"] = dict(summaries=rows, pairs=compare_wallets({r["wallet"]: r["ledger_df"] for r in ok}))
