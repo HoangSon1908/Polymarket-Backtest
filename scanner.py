@@ -40,7 +40,7 @@ def get_http_session() -> requests.Session:
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry_cfg)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Backtest-Extractor/2.1"})
+        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Backtest-Extractor/2.2"})
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -269,7 +269,14 @@ def parse_tournament(title: str) -> str:
         if m:
             return f"Weather:{m.group(1).strip()}"
     if " - " in t:
-        suffix = t.split(" - ", 1)[1].strip()
+        parts = [p.strip() for p in t.split(" - ") if p.strip()]
+        stage_only_re = re.compile(
+            r"^(group(\s+stage)?|playoffs?|play-?in|closed\s+qualifier|open\s+qualifier|swiss(\s+stage)?|stage\s*\d*|series\s*#\d+|cup\s*#\d+)$",
+            flags=re.IGNORECASE,
+        )
+        while len(parts) > 2 and stage_only_re.match(parts[-1]):
+            parts.pop()
+        suffix = parts[-1]
         for stage in (
             " Group", " Playoffs", " Play-In", " Closed Qualifier",
             " Open Qualifier", " Swiss", " Stage", " Series #", " Cup #",
@@ -346,11 +353,11 @@ def build_ai_slim_csv(
     min_whale_cost: float = 0.0,
 ) -> pd.DataFrame:
     """
-    Nén tối đa file CSV cho Gemini (~10-13 tokens/dòng, giảm ~60% so với bản cũ):
+    Nén tối đa file CSV cho Gemini (~11-14 tokens/dòng, giảm ~60% so với bản cũ):
     - Cắt bỏ giây (:SS), xóa month & last_time_vn trùng lặp.
     - Thay chuỗi hex condition_id bằng mã nhóm ngắn H1, H2... chỉ trên kèo có Hedge 2 đầu.
     - Xóa hậu tố giải đấu đã tách ở cột tournament & tiền tố boilerplate trong title.
-    - Xóa cột tính toán suy diễn (roi_pct, avg_clip_usdc) nhưng giữ đủ 100% biến gốc để chạy mọi phép kiểm định.
+    - Xuất is_win chuẩn int (1 / 0) từ total_pnl và giữ sell_count để tách giữ đáo hạn vs bán non.
     """
     sub = df.copy()
     if clean_only and "is_backtest_clean" in sub.columns:
@@ -374,17 +381,21 @@ def build_ai_slim_csv(
 
     def _compact_title(row) -> str:
         t = str(row["title"] or "")
-        if row.get("tournament") not in ("", "Unknown", "Side_Market") and " - " in t:
-            t = t.split(" - ", 1)[0].strip()
+        tourney = str(row.get("tournament") or "")
+        if tourney not in ("", "Unknown", "Side_Market") and " - " in t:
+            if t.endswith(f" - {tourney}"):
+                t = t[: -(len(tourney) + 3)].strip()
+            else:
+                t = t.rsplit(" - ", 1)[0].strip()
         return re.sub(
-            r"^(Counter-Strike:\s*|Dota 2:\s*|League of Legends:\s*|Valorant:\s*|Will the highest temperature in\s*)",
+            r"^(Counter-Strike:\s*|Dota 2:\s*|League of Legends:\s*|Valorant:\s*|Will the (?:highest|lowest) temperature in\s*)",
             "",
             t,
             flags=re.IGNORECASE,
         )
 
     sub["title"] = sub.apply(_compact_title, axis=1)
-    sub["is_win"] = np.where(sub["is_win"].fillna(False), "1", "")
+    sub["is_win"] = (pd.to_numeric(sub["total_pnl"], errors="coerce").fillna(0.0) > 0).astype(int)
     sub["record_type"] = sub["record_type"].replace({
         "SETTLED_CLOB": "CLOB",
         "SETTLED_SPLIT_MERGE": "SM",
@@ -395,7 +406,7 @@ def build_ai_slim_csv(
     keep_cols = [
         "entry_time_vn", "record_type", "hedge_id", "title", "outcome",
         "market_type", "tournament", "avg_price", "true_cost", "total_pnl",
-        "is_win", "buy_count", "accum_hours", "hold_hours",
+        "is_win", "buy_count", "sell_count", "accum_hours", "hold_hours",
     ]
     return sub[[c for c in keep_cols if c in sub.columns]].reset_index(drop=True)
 
@@ -500,7 +511,7 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
             item["_queried_status"] = st_val
         return batch
 
-    # Chạy song song 5 luồng status + 1 luồng activity cùng lúc (~3x-4x nhanh hơn)
+    # Chạy song song 5 luồng status + 1 luồng activity cùng lúc
     with ThreadPoolExecutor(max_workers=6) as pool:
         pos_futures = [pool.submit(_pull_pos, st_val) for st_val in statuses]
         act_future = pool.submit(fetch_v2_cursor, ACTIVITY_URL, {"user": w, "limit": 500}, 150)
@@ -542,13 +553,20 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     df["title"] = col(df, ["title", "question"], "").astype(str).str.strip()
     df["outcome"] = col(df, ["outcome"], "").astype(str).str.strip()
 
+    # Dedup theo token_id (không ghép status để tránh nhân đôi nếu vị thế đổi trạng thái lúc kéo đa luồng)
+    df["_st_prio"] = np.where(df["status"] == "OPEN", 1, 0)
+    df = df.sort_values("_st_prio", ascending=True)
     dedup_key = np.where(
         df["token_id"] != "",
-        df["token_id"] + "_" + df["status"],
-        df["condition_id"] + "_" + df["outcome"] + "_" + df["status"],
+        df["token_id"],
+        df["condition_id"] + "_" + df["outcome"].str.lower(),
     )
     df["_dedup_key"] = dedup_key
-    df = df.drop_duplicates(subset=["_dedup_key"], keep="first").drop(columns=["_dedup_key"]).reset_index(drop=True)
+    df = (
+        df.drop_duplicates(subset=["_dedup_key"], keep="first")
+        .drop(columns=["_dedup_key", "_st_prio"])
+        .reset_index(drop=True)
+    )
 
     df["avg_price"] = pd.to_numeric(col(df, ["avg_price"]), errors="coerce").fillna(0.0)
     df["entry_cost_usdc"] = pd.to_numeric(col(df, ["entry_cost_usdc"]), errors="coerce").fillna(0.0)
@@ -760,11 +778,16 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
         "OPEN",
         np.where(has_split_merge, "SETTLED_SPLIT_MERGE", np.where(is_valid_clob_price, "SETTLED_CLOB", "SETTLED_ESTIMATED")),
     )
-    df["is_win"] = np.where(
-        df["status"] == "REDEEMABLE",
-        True,
-        np.where(df["status"] == "REDEEMABLE_LOST", False, df["total_pnl"] > 0),
-    )
+
+    # Làm tròn các cột tiền tệ TRƯỚC khi tính is_win và roi_pct
+    df["avg_price"] = df["avg_price"].round(4)
+    df["true_cost"] = df["true_cost"].round(2)
+    df["realized_pnl"] = df["realized_pnl"].round(2)
+    df["unrealized_pnl"] = df["unrealized_pnl"].round(2)
+    df["total_pnl"] = (df["realized_pnl"] + df["unrealized_pnl"]).round(2)
+
+    # Luôn tính is_win thuần theo total_pnl đã làm tròn, không ép cứng theo status
+    df["is_win"] = df["total_pnl"] > 0
 
     df["roi_pct"] = np.where(
         (df["true_cost"] > 0.05) & (df["cost_source"] != "UNAVAILABLE"),
@@ -787,17 +810,16 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
         ),
     )
 
-    cid_outcomes = df[df["condition_id"] != ""].groupby("condition_id")["outcome"].nunique()
+    # Lọc dust < $10 khi gắn nhãn Hedge 2 đầu
+    cid_outcomes = (
+        df[(df["condition_id"] != "") & (df["true_cost"] >= 10.0)]
+        .groupby("condition_id")["outcome"]
+        .nunique()
+    )
     hedged_set = set(cid_outcomes[cid_outcomes >= 2].index)
     df["is_hedged"] = df["condition_id"].isin(hedged_set)
     df["market_type"] = df["title"].apply(parse_market_type)
     df["tournament"] = df["title"].apply(parse_tournament)
-
-    df["avg_price"] = df["avg_price"].round(4)
-    df["true_cost"] = df["true_cost"].round(2)
-    df["realized_pnl"] = df["realized_pnl"].round(2)
-    df["unrealized_pnl"] = df["unrealized_pnl"].round(2)
-    df["total_pnl"] = df["total_pnl"].round(2)
 
     # Gộp 2 chân SPLIT/MERGE theo condition_id (Cách C)
     sm_mask = (df["record_type"] == "SETTLED_SPLIT_MERGE") & (df["condition_id"] != "")
