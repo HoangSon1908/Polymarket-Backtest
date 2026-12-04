@@ -2,31 +2,98 @@ name: CI
 
 on:
   push:
+    branches: [main, "feat/**"]
   pull_request:
+    branches: [main]
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
+          cache: "pip"
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install -r requirements.txt marimo pytest
+        run: pip install -r requirements.txt
+      - name: Syntax check & single-file check
+        run: |
+          python -m py_compile scanner.py
+          PY_COUNT=$(find . -maxdepth 3 -name '*.py' ! -path './.git/*' | wc -l)
+          test "$PY_COUNT" -eq 1
+      - name: Run v10.2 core regression & Streamlit AppTest suite
+        run: |
+          python - <<'PY'
+          import math, tempfile
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          from streamlit.testing.v1 import AppTest
+          import scanner
 
-      - name: Compile Streamlit entrypoint
-        run: python -m py_compile scanner.py
+          # 1. REDEEMABLE loss bug regression
+          def mk(i, **kw):
+              d = {
+                  "status": "CLOSED", "condition_id": f"0xcid_{i}", "token_id": f"tok_{i}",
+                  "event_id": f"ev_{i}", "event_slug": f"highest-temperature-in-nyc-day-{i}",
+                  "event_title": f"Highest temperature in NYC on Day {i}?",
+                  "title": f"Will the highest temperature in NYC be 60F on Day {i}?",
+                  "outcome": "Yes", "avg_price": 0.5, "total_size": 100.0, "current_size": 0.0,
+                  "entry_cost_usdc": 0.0, "total_cost_usdc": 0.0, "entry_fees_usdc": 0.1,
+                  "realized_pnl": 50.0, "unrealized_pnl": 0.0,
+                  "first_entry_at": 1_790_000_000.0 + i * 86400.0,
+                  "last_event_at": 1_790_036_000.0 + i * 86400.0,
+              }
+              d.update(kw)
+              return d
 
-      - name: Verify headless poly_core (zero streamlit import)
-        run: python -c "import sys, poly_core; assert 'streamlit' not in sys.modules; print('poly_core', poly_core.CORE_VERSION)"
+          pos_r = [mk(i, status="REDEEMABLE", realized_pnl=50.0 if i < 10 else -50.0) for i in range(20)]
+          df_r = scanner.build_canonical_ledger(pos_r, [], sells_complete=True)
+          assert int(df_r["is_win"].sum()) == 10
+          cfg = scanner.STRATEGY_PRESETS["v10 Copyability (CLOB + Event LogG)"]
+          ev_r = scanner.evaluate_4_pillars(df_r, cfg=cfg, cat_code="WEATHER", z_min_dyn=1.45, evt_max_z=1.5, sells_complete=True)
+          assert abs(ev_r["cap_edge_pct"]) < 0.5
 
-      - name: Lint Marimo app DAG
-        run: marimo check backtest_app.py
+          # 2. Negative-ROI wallet NEVER gets COPY_READY or WATCHLIST
+          now_ts = 1_795_000_000.0
+          pos_neg = [mk(i, event_id=f"w_{i}", avg_price=0.25, total_size=80.0, realized_pnl=60.0,
+                        first_entry_at=now_ts - (i * 2 + 2) * 86400 - 18000, last_event_at=now_ts - (i * 2 + 2) * 86400) for i in range(25)]
+          pos_neg.append(mk(99, event_id="loss", avg_price=0.5, total_size=20000.0, realized_pnl=-10000.0,
+                            first_entry_at=now_ts - 5 * 86400 - 18000, last_event_at=now_ts - 5 * 86400))
+          df_neg = scanner.build_canonical_ledger(pos_neg, [], sells_complete=True)
+          ev_neg = scanner.evaluate_4_pillars(df_neg, cfg=cfg, cat_code="ESPORTS", z_min_dyn=1.45, evt_max_z=1.5, sells_complete=True, now_ts=now_ts)
+          assert ev_neg["roi_pct"] < 0 and ev_neg["copy_verdict"] == "REJECT"
 
-      - name: Run core & embedded Marimo pytest
-        run: pytest -q tests/test_poly_core.py backtest_app.py
+          # 3. CLOB SLOW_ALPHA vs LATENCY_SNIPER vs PASSIVE_MAKER
+          def ms(ep, pre, p1, p5, pm):
+              ts = 1_790_000_000
+              return {"token_id": "t", "entry_ts": ts, "entry_price": ep, "usdc_size": 100.0, "title": "M",
+                      "history": [{"t": ts-60, "p": pre}, {"t": ts+60, "p": p1}, {"t": ts+300, "p": p5}, {"t": ts+1800, "p": pm}, {"t": ts+3600, "p": pm}]}
+          assert scanner.analyze_clob_price_samples([ms(0.50, 0.50, 0.505, 0.51, 0.56) for _ in range(5)])["execution_class"] == "SLOW_ALPHA"
+          assert scanner.analyze_clob_price_samples([ms(0.50, 0.495, 0.62, 0.64, 0.65) for _ in range(5)])["execution_class"] == "LATENCY_SNIPER"
+          assert scanner.analyze_clob_price_samples([ms(0.45, 0.48, 0.46, 0.46, 0.46) for _ in range(5)])["execution_class"] == "PASSIVE_MAKER"
+
+          # 4. 5-axis audit + Dossier v2.0 + Prompt Injection sanitization + SQLite read-only security
+          m = scanner.compute_audit_metrics(df_r, bootstrap_iters=200)
+          d = scanner.build_agent_dossier({"wallet": "0x" + "1"*40, "profile_name": "<script>x</script>Whale", "ledger_df": df_r, "metrics": m, "data_receipt": {}})
+          assert d["schema_version"] == "2.0" and "<script>" not in d["untrusted_external_data"]["profile_name"]
+          with tempfile.TemporaryDirectory() as td:
+              st_db = scanner.IntelStore(db_path=str(Path(td) / "t.sqlite"))
+              try:
+                  st_db.set_kv_many([("k", {"ok": 1})])
+                  assert st_db.get_kv("k") == {"ok": 1}
+                  try:
+                      st_db.read_only_query("DROP TABLE kv_cache")
+                      raise AssertionError("DROP should fail")
+                  except ValueError:
+                      pass
+              finally:
+                  st_db.close()
+
+          # 5. Official Streamlit AppTest headless UI boot check
+          at = AppTest.from_file("scanner.py", default_timeout=20)
+          at.run()
+          assert not at.exception, f"AppTest exceptions: {at.exception}"
+          print("ALL_CI_CHECKS_PASSED")
+          PY
