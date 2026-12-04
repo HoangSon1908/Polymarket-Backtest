@@ -267,3 +267,43 @@ def test_prompt_injection_sanitization_and_dossier_boundary() -> None:
     assert "<system>" not in ext["top_event_title"]
     md = build_agent_markdown(dossier)
     assert "POLYMARKET WALLET AUDIT DOSSIER" in md
+
+
+def test_to_epoch_series_mixed_iso_formats_and_unit_safety() -> None:
+    from poly_core import to_epoch_series
+
+    s = pd.Series([
+        1_790_000_000,
+        "2026-11-30T10:00:00Z",
+        "2026-11-30T10:00:00.123456Z",
+        "",
+        None,
+    ])
+    out = to_epoch_series(s)
+    assert out.iloc[0] == pytest.approx(1_790_000_000.0)
+    assert 1_790_000_000.0 < out.iloc[1] < 1_800_000_000.0
+    assert out.iloc[2] == pytest.approx(out.iloc[1] + 0.123456, abs=1e-3)
+    assert pd.isna(out.iloc[3]) and pd.isna(out.iloc[4])
+
+
+def test_rate_limiter_scales_up_and_snapshot_source_filter(tmp_path: Path) -> None:
+    from poly_core import AdaptiveRateLimiter
+    from poly_core.cli import EXIT_BAD_INPUT, main as cli_main
+
+    lim = AdaptiveRateLimiter(max_concurrency=24)
+    lim.set_max_concurrency(40)
+    assert lim._limit == 40
+
+    store = IntelStore(db_path=str(tmp_path / "snap.sqlite"))
+    try:
+        w = "0x" + "b" * 40
+        store.save_snapshot(w, "finder", "gem", 4, 100.0, 5.0, 2.5, 0.5, "PASS_4_OF_4", {})
+        store.save_snapshot(w, "backtest", "window_0d", 4, 100.0, 5.0, 2.5, 0.5, "AUDITED", {})
+        finder_snaps = store.get_snapshots(since_days=30, min_gates=3, source="finder")
+        assert len(finder_snaps) == 1
+        assert finder_snaps[0]["source"] == "finder"
+    finally:
+        store.close()
+
+    rc = cli_main(["audit", "0x" + "1" * 40, "--slippage-bps", "notanint", "--quiet"])
+    assert rc == EXIT_BAD_INPUT

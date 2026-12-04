@@ -19,6 +19,7 @@ from .api import (
     sf,
     to_epoch,
 )
+from .dossier import sanitize_untrusted_text
 from .ledger import build_canonical_ledger, detect_profile_name
 from .metrics import (
     calc_dynamic_z_min,
@@ -195,7 +196,7 @@ async def sync_wallet_data(
     )
 
     # Helper for each position status (resuming from tier2_prefetch cursor if provided!)
-    async def _pull_status(st_name: str) -> tuple[str, list[dict[str, Any]], bool]:
+    async def _pull_status(st_name: str) -> tuple[str, list[dict[str, Any]], bool, str]:
         pref = (tier2_prefetch or {}).get(st_name)
         base_rows: list[dict[str, Any]] = []
         start_cur: str | None = None
@@ -203,7 +204,7 @@ async def sync_wallet_data(
         if pref is not None:
             base_rows = list(pref.get("rows") or [])
             if not pref.get("has_more") or not pref.get("next_cursor"):
-                return st_name, base_rows, False
+                return st_name, base_rows, False, ""
             start_cur = pref.get("next_cursor")
 
         params: dict[str, Any] = {"user": w, "status": st_name, "limit": 500}
@@ -228,9 +229,11 @@ async def sync_wallet_data(
             r.setdefault("status", st_name)
             r["_queried_status"] = st_name
         combined = base_rows + res.rows
-        return st_name, combined, bool(res.has_more and not res.stopped_early_by_ts)
+        return st_name, combined, bool(res.has_more and not res.stopped_early_by_ts), res.error
 
-    async def _pull_act(act_type: str, side: str | None, max_p: int, use_start: bool) -> tuple[list[dict[str, Any]], bool]:
+    async def _pull_act(
+        act_type: str, side: str | None, max_p: int, use_start: bool
+    ) -> tuple[list[dict[str, Any]], bool, str]:
         params: dict[str, Any] = {"user": w, "limit": 500, "type": act_type}
         if side:
             params["side"] = side
@@ -243,7 +246,7 @@ async def sync_wallet_data(
             stop_before_ts=float(effective_act_start) if (use_start and effective_act_start) else None,
             ts_keys=("timestamp", "created_at"),
         )
-        return res.rows, bool(res.has_more and not res.stopped_early_by_ts)
+        return res.rows, bool(res.has_more and not res.stopped_early_by_ts), res.error
 
     # Launch ALL streams + profile lookup concurrently!
     tasks: list[Any] = [
@@ -266,33 +269,53 @@ async def sync_wallet_data(
 
     new_pos: list[dict[str, Any]] = []
     pos_truncated = False
-    for r in results[:5]:
+    pos_errors: list[str] = []
+    open_ok = True
+    for idx, r in enumerate(results[:5]):
         if isinstance(r, Exception):
+            pos_errors.append(str(r))
+            if idx == 4:
+                open_ok = False
             continue
-        _st, rows, trunc = r
+        st_name, rows, trunc, err_str = r
         new_pos.extend(rows)
         if trunc:
             pos_truncated = True
+        if err_str:
+            pos_errors.append(f"{st_name}: {err_str}")
+            if st_name == "OPEN":
+                open_ok = False
 
     new_act: list[dict[str, Any]] = []
     sells_trunc = False
     buys_trunc = False
+    sell_ok = True
+    act_errors: list[str] = []
     for idx, r in enumerate(results[5:10]):
         if isinstance(r, Exception):
+            act_errors.append(str(r))
+            if idx == 0:
+                sell_ok = False
             continue
-        rows, trunc = r
+        rows, trunc, err_str = r
         new_act.extend(rows)
-        if idx == 0 and trunc:
-            sells_trunc = True
+        if idx == 0:
+            if trunc:
+                sells_trunc = True
+            if err_str:
+                sell_ok = False
         if idx == 3 and trunc:
             buys_trunc = True
+        if err_str:
+            act_errors.append(err_str)
 
     looked_up_name = ""
     if need_name_lookup and len(results) > 10 and isinstance(results[10], str):
         looked_up_name = results[10]
 
-    # Persist incrementally into SQLite WAL
-    store.upsert_positions(w, new_pos, replace_open=True)
+    # Persist incrementally into SQLite WAL (never wipe OPEN if OPEN fetch failed!)
+    if new_pos or open_ok:
+        store.upsert_positions(w, new_pos, replace_open=open_ok)
     store.upsert_activities(w, new_act)
 
     if can_delta:
@@ -311,7 +334,8 @@ async def sync_wallet_data(
     closed_rows = [p for p in all_pos if str(p.get("status") or "").upper() == "CLOSED"]
     closed_wm = _max_ts(closed_rows, ("last_event_at", "updated_at", "first_entry_at"))
     act_wm = _max_ts(all_act, ("timestamp", "created_at"))
-    sells_complete = not sells_trunc
+    sells_complete = sell_ok and (not sells_trunc)
+    fatal_upstream_err = pos_errors[0] if (not new_pos and len(pos_errors) >= 5) else ""
 
     effective_stored_window = (
         0
@@ -319,19 +343,20 @@ async def sync_wallet_data(
         else max(window_days, int(meta.get("window_days") or 0) if (can_delta and meta) else 0)
     )
 
-    store.upsert_sync_meta(
-        w,
-        {
-            "profile_name": profile_name,
-            "last_pos_sync_at": now_ts,
-            "closed_watermark_ts": closed_wm,
-            "act_watermark_ts": act_wm,
-            "sells_complete": sells_complete,
-            "positions_truncated": pos_truncated,
-            "activity_truncated": buys_trunc or sells_trunc,
-            "window_days": effective_stored_window,
-        },
-    )
+    if not fatal_upstream_err:
+        store.upsert_sync_meta(
+            w,
+            {
+                "profile_name": profile_name,
+                "last_pos_sync_at": now_ts,
+                "closed_watermark_ts": closed_wm,
+                "act_watermark_ts": act_wm,
+                "sells_complete": sells_complete,
+                "positions_truncated": pos_truncated,
+                "activity_truncated": buys_trunc or sells_trunc,
+                "window_days": effective_stored_window,
+            },
+        )
 
     receipt = {
         "cache_hit": False,
@@ -339,9 +364,11 @@ async def sync_wallet_data(
         "window_days": window_days,
         "sells_complete": sells_complete,
         "positions_truncated": pos_truncated,
-        "activity_truncated": buys_trunc or sells_trunc,
-        "sells_truncated": sells_trunc,
+        "activity_truncated": buys_trunc or sells_trunc or (not sell_ok),
+        "sells_truncated": sells_trunc or (not sell_ok),
         "buys_truncated": buys_trunc,
+        "upstream_errors": (pos_errors + act_errors)[:5],
+        "fatal_upstream_error": fatal_upstream_err,
         "positions_count": len(all_pos),
         "activities_count": len(all_act),
         "synced_at_utc": datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -383,7 +410,7 @@ async def run_finder_scan(
     periods = ["month", "all"] if rng_code == "CROSS_MA" else [rng_code]
     orders = ["PNL", "VOL"] if include_vol_merge else [order_by]
     slices = [(p, o) for p in periods for o in orders]
-    per_slice_n = top_n if len(slices) == 1 else max(100, int(math.ceil(top_n * 0.85)))
+    per_slice_n = min(1000, int(math.ceil(top_n * 1.5))) if len(slices) == 1 else max(100, int(math.ceil(top_n * 0.85)))
 
     slice_tasks = [
         client.fetch_leaderboard_slice(
@@ -409,16 +436,14 @@ async def run_finder_scan(
             pnl = sf(item.get("pnl") or item.get("total_pnl") or item.get("totalPnl"))
             vol = sf(item.get("vol") or item.get("volume") or item.get("total_volume") or item.get("totalVolume"))
             rank = int(sf(item.get("rank"), idx))
-            uname = (
-                str(
-                    item.get("user_name")
-                    or item.get("userName")
-                    or item.get("name")
-                    or item.get("pseudonym")
-                    or ""
-                ).strip()
-                or f"{w[:6]}...{w[-4:]}"
-            )
+            uname = sanitize_untrusted_text(
+                item.get("user_name")
+                or item.get("userName")
+                or item.get("name")
+                or item.get("pseudonym")
+                or "",
+                max_len=64,
+            ) or f"{w[:6]}...{w[-4:]}"
             pv_pct = round((pnl / vol * 100.0) if vol > 0 else 0.0, 2)
             prev = wallet_map.get(w)
             if prev is None or pnl > prev["pnl_usdc"]:
@@ -486,7 +511,7 @@ async def run_finder_scan(
     # Batched SQLite prefetch (1 query instead of 500 connect() calls!)
     s1_wallets = [r["wallet"] for r in s1_pass]
     t1_keys = [f"t1_v9:{w}" for w in s1_wallets]
-    t2_keys = [f"t2_v9:{w}" for w in s1_wallets]
+    t2_keys = [f"t2_v9:{w}:{window_days}" for w in s1_wallets]
     kv_prefetched = store.get_kv_many(t1_keys + t2_keys)
 
     # ---- STREAMING ASYNC QUEUE PIPELINE (T1 -> T2 -> T3, NO STAGE BARRIERS) ----
@@ -597,7 +622,8 @@ async def run_finder_scan(
                 q_t2.task_done()
                 return
             w = row["wallet"]
-            snap = kv_prefetched.get(f"t2_v9:{w}")
+            t2_key = f"t2_v9:{w}:{window_days}"
+            snap = kv_prefetched.get(t2_key)
             if snap is None:
                 # Fetch all 4 settled statuses CONCURRENTLY; CLOSED uses unbiased TIMESTAMP DESC!
                 async def _one_status(st_name: str) -> tuple[str, dict[str, Any]]:
@@ -626,7 +652,7 @@ async def run_finder_scan(
                 parts = await asyncio.gather(*(_one_status(s) for s in SETTLED_STATUSES))
                 snap = dict(parts)
                 async with kv_lock:
-                    kv_buf.append((f"t2_v9:{w}", snap))
+                    kv_buf.append((t2_key, snap))
                 await _flush_kv()
 
             counters["t2_done"] += 1
@@ -706,12 +732,13 @@ async def run_finder_scan(
                     if ev["gates_passed"] >= 3:
                         rec = {
                             "rank": row["rank"],
-                            "user_name": prof_name or row["user_name"],
+                            "user_name": sanitize_untrusted_text(prof_name or row["user_name"], max_len=64),
                             "wallet": w,
                             "profile_url": row["profile_url"],
                             "source_slice": row["source_slice"],
                             **ev,
                             "data_receipt": receipt,
+                            "untrusted_fields": ["user_name"],
                         }
                         candidates.append(rec)
                         store.save_snapshot(
@@ -806,7 +833,7 @@ async def run_wallet_audit(
     t0 = time.perf_counter()
     wallet, preset_name, err = await client.resolve_wallet(raw_input)
     if err:
-        return {"error": err, "exit_code": 2}
+        return {"error": err, "exit_code": 3 if err.startswith("Upstream error") else 2}
 
     raw_pos, raw_act, receipt, prof_name = await sync_wallet_data(
         client=client,
@@ -819,6 +846,8 @@ async def run_wallet_audit(
         resolve_name=resolve_name,
         force_refresh=force_refresh,
     )
+    if receipt.get("fatal_upstream_error") and not raw_pos:
+        return {"error": f"Upstream API failure: {receipt['fatal_upstream_error']}", "exit_code": 3}
     final_name = preset_name or prof_name or f"{wallet[:6]}_{wallet[-4:]}"
 
     ledger_df = build_canonical_ledger(
@@ -868,7 +897,7 @@ async def run_receipts_check(
     min_age_hours: float = 12.0,
 ) -> dict[str, Any]:
     """Horizon Receipts: verify forward out-of-sample PnL of past Finder picks since scan timestamp."""
-    snaps = store.get_snapshots(since_days=since_days, min_gates=min_gates)
+    snaps = store.get_snapshots(since_days=since_days, min_gates=min_gates, source="finder")
     now_ts = time.time()
     eligible = [s for s in snaps if (now_ts - float(s["scanned_at"])) >= min_age_hours * 3600.0]
 

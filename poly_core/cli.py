@@ -171,7 +171,11 @@ async def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 async def _cmd_audit(args: argparse.Namespace) -> int:
-    slippage_grid = tuple(int(x.strip()) for x in args.slippage_bps.split(",") if x.strip())
+    try:
+        slippage_grid = tuple(int(x.strip()) for x in args.slippage_bps.split(",") if x.strip())
+    except ValueError:
+        _log(f"Invalid --slippage-bps '{args.slippage_bps}': expected comma-separated integers.", quiet=False)
+        return EXIT_BAD_INPUT
     if not slippage_grid:
         slippage_grid = (0, 50, 100, 200)
 

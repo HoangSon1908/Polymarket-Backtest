@@ -45,12 +45,12 @@ def to_epoch_series(series: pd.Series) -> pd.Series:
 
     need_dt = out.isna() & series.notna() & (series.astype(str).str.strip() != "")
     if need_dt.any():
-        parsed = pd.to_datetime(series[need_dt], utc=True, errors="coerce")
+        parsed = pd.to_datetime(series[need_dt], format="mixed", utc=True, errors="coerce")
         valid_dt = parsed.notna()
         if valid_dt.any():
-            # Convert timezone-aware datetime64[ns, UTC] cleanly to epoch seconds
-            epochs = parsed[valid_dt].astype("int64") / 1e9
-            out.loc[parsed[valid_dt].index] = epochs.values
+            # Unit-agnostic epoch seconds (safe across pandas 2.x ns and 3.x us resolutions)
+            epochs = (parsed[valid_dt] - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
+            out.loc[parsed[valid_dt].index] = epochs.to_numpy(dtype="float64")
     return out
 
 

@@ -169,7 +169,9 @@ class AdaptiveRateLimiter:
 
     def set_max_concurrency(self, max_concurrency: int) -> None:
         self.max_limit = max(self.min_limit, int(max_concurrency))
-        if self._limit > self.max_limit:
+        if self.rate_limit_hits == 0:
+            self._limit = self.max_limit
+        elif self._limit > self.max_limit:
             self._limit = self.max_limit
 
     async def acquire(self) -> None:
@@ -590,14 +592,19 @@ class PolymarketClient:
         handle = cleaned.lstrip("@").strip()
         resolved = ""
         found_name = handle
+        had_upstream_err = False
+        last_upstream_err = ""
 
-        resp, _ = await self._get_with_retry(
+        resp, req_err = await self._get_with_retry(
             f"{GAMMA_API_BASE}/public-search",
             params={"q": handle, "search_profiles": "true", "limit_per_type": 10},
             timeout=8.0,
             max_attempts=2,
         )
-        if resp is not None and resp.status_code == 200:
+        if resp is None or resp.status_code == 429 or resp.status_code >= 500:
+            had_upstream_err = True
+            last_upstream_err = req_err or (f"HTTP {resp.status_code}" if resp is not None else "Network error")
+        elif resp.status_code == 200:
             try:
                 profiles = (json_loads(resp.content) or {}).get("profiles") or []
                 for p in profiles:
@@ -619,17 +626,22 @@ class PolymarketClient:
                 pass
 
         if not resolved:
-            resp, _ = await self._get_with_retry(
+            resp, req_err = await self._get_with_retry(
                 f"https://polymarket.com/@{handle}",
                 timeout=8.0,
                 max_attempts=2,
             )
-            if resp is not None and resp.status_code == 200:
+            if resp is None or resp.status_code == 429 or resp.status_code >= 500:
+                had_upstream_err = True
+                last_upstream_err = req_err or (f"HTTP {resp.status_code}" if resp is not None else "Network error")
+            elif resp.status_code == 200:
                 m = re.search(r'"proxyWallet"\s*:\s*"(0x[a-fA-F0-9]{40})"', resp.text)
                 if m:
                     resolved = m.group(1).lower()
 
         if not resolved:
+            if had_upstream_err:
+                return "", "", f"Upstream error resolving '{cleaned}': {last_upstream_err}"
             return "", "", f"Wallet not found for '{cleaned}'. Paste a 0x... address directly."
 
         auto_name = sanitize_filename_part(found_name) or f"{resolved[:6]}_{resolved[-4:]}"

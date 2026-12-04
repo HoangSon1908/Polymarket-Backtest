@@ -184,6 +184,43 @@ class TursoHttpMirror:
             ]
         )
 
+    def get_snapshots(
+        self, since_days: int = 30, min_gates: int = 3, source: str | None = None
+    ) -> list[dict[str, Any]]:
+        if not self._ready:
+            return []
+        cutoff = time.time() - max(1, since_days) * 86400.0
+        sql = (
+            "SELECT snapshot_id, wallet, scanned_at, source, preset, gates_passed, "
+            "net_pnl, roi_pct, event_z, deflated_z, verdict, payload_json "
+            "FROM underwriting_snapshots WHERE scanned_at >= ? AND gates_passed >= ?"
+        )
+        args: list[Any] = [cutoff, int(min_gates)]
+        if source:
+            sql += " AND source = ?"
+            args.append(source)
+        sql += " ORDER BY scanned_at DESC"
+        res = self._exec([(sql, args)])
+        if not res:
+            return []
+        cols = (
+            "snapshot_id", "wallet", "scanned_at", "source", "preset", "gates_passed",
+            "net_pnl", "roi_pct", "event_z", "deflated_z", "verdict", "payload_json",
+        )
+        out: list[dict[str, Any]] = []
+        stmt_res = res[0].get("response", {}).get("result", {})
+        for row in stmt_res.get("rows", []):
+            try:
+                rec = {c: row[i].get("value") for i, c in enumerate(cols)}
+                rec["scanned_at"] = float(rec["scanned_at"])
+                rec["gates_passed"] = int(rec["gates_passed"])
+                for fk in ("net_pnl", "roi_pct", "event_z", "deflated_z"):
+                    rec[fk] = float(rec[fk])
+                out.append(rec)
+            except Exception:
+                continue
+        return out
+
 
 def _pos_dedup_key(row: dict[str, Any]) -> str:
     status = str(row.get("status") or row.get("_queried_status") or "CLOSED").upper()
@@ -601,18 +638,25 @@ class IntelStore:
             self.turso.save_snapshot(snap)
         return snap_id
 
-    def get_snapshots(self, since_days: int = 30, min_gates: int = 3) -> list[dict[str, Any]]:
+    def get_snapshots(
+        self, since_days: int = 30, min_gates: int = 3, source: str | None = None
+    ) -> list[dict[str, Any]]:
         cutoff = time.time() - max(1, since_days) * 86400.0
+        sql = "SELECT * FROM underwriting_snapshots WHERE scanned_at >= ? AND gates_passed >= ?"
+        params: list[Any] = [cutoff, int(min_gates)]
+        if source:
+            sql += " AND source = ?"
+            params.append(source)
+        sql += " ORDER BY scanned_at DESC"
         with self._lock:
-            cur = self._conn.execute(
-                """
-                SELECT * FROM underwriting_snapshots
-                WHERE scanned_at >= ? AND gates_passed >= ?
-                ORDER BY scanned_at DESC
-                """,
-                (cutoff, int(min_gates)),
-            )
-            return [dict(r) for r in cur.fetchall()]
+            cur = self._conn.execute(sql, params)
+            local_rows = [dict(r) for r in cur.fetchall()]
+        if self.turso and self.turso.active:
+            by_id = {r["snapshot_id"]: r for r in local_rows}
+            for r in self.turso.get_snapshots(since_days=since_days, min_gates=min_gates, source=source):
+                by_id.setdefault(r["snapshot_id"], r)
+            return sorted(by_id.values(), key=lambda x: float(x["scanned_at"]), reverse=True)
+        return local_rows
 
     # -------- Read-Only Agent SQL Query --------
     def read_only_query(self, sql: str, limit: int = 500) -> list[dict[str, Any]]:
