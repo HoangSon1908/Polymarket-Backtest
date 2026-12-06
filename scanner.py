@@ -1,12 +1,19 @@
-"""Polymarket Backtest Extractor v2.5 — AI-Audit Single-CSV Edition.
+"""Polymarket Backtest Extractor v2.6 — AI-Audit Single-CSV Edition.
 
-Nâng cấp từ v2.4 (vá 3 lỗi thực tế từ Polymarket Data API v2):
-- Vá lỗi "dương ảo" ($0.00) ở kèo thua đã đóng (status=CLOSED, sell_count=0): đối chiếu thêm
-  sự kiện REDEEM trong /v2/activity (0 API phát sinh) và ngưỡng lãi kỳ vọng >= $0.10 để trừ
-  đúng -true_cost mà không đụng nhầm kèo thắng 99.9¢ lãi $0.005 làm tròn về $0.00.
-- Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares) cho nhóm
-  CLOB/OPEN không bán nằm trong biên phí hợp lệ (+0.02¢ đến +2.5¢), xóa bỏ lệch chuẩn .xx99
-  giữa CLOSED (sau phí) và REDEEMABLE/OPEN (trước phí).
+Nâng cấp từ v2.5 (vá 3 lỗi biên phát hiện khi kiểm toán sổ cái thực tế):
+- Vá #1 (is_hedged cỡ nhỏ): bỏ sàn cứng $10 gây sót Hedge 2 đầu quy mô $2-$9; gắn cờ khi cả 2 chiều
+  cùng condition_id đều >= $0.50 và chân nhỏ >= $1.00 (hoặc >= 10% chân lớn), chống bỏ sót Hedge nhỏ
+  mà không gắn nhầm bụi vài cent.
+- Vá #2 (phí Taker bị hụt trên REDEEMABLE_LOST mới): khi API chưa chốt sự kiện tất toán cuối lên
+  realized_pnl (realized_pnl == 0, sell_count == 0, not act_truncated), đồng bộ lại unrealized_pnl
+  để total_pnl = realized_pnl + unrealized_pnl = -true_cost trong biên phí Taker hợp lệ (<= 5.5%).
+- Vá #3 (hold_hours giả trên REDEEMABLE_LOST mới): gán hold_hours = NaN khi status=REDEEMABLE_LOST
+  có last_event_at chưa vượt quá last_buy_ts + 60s (tránh lệch hold_hours = 0.0h / accum_hours làm
+  nhiễu bộ lọc Live-betting < 1.5h).
+
+Kế thừa toàn bộ bản vá cốt lõi từ v2.5:
+- Khôi phục kèo thua đã đóng bị trả $0.00 (đối chiếu REDEEM trong /v2/activity + ngưỡng >= $0.10).
+- Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares) trong biên (+0.02¢, +2.5¢].
 - Phân tách rạch ròi status=R (REDEEMABLE thắng chờ Claim) vs status=L (REDEEMABLE_LOST thua).
 """
 
@@ -25,7 +32,7 @@ from requests.adapters import HTTPAdapter
 import streamlit as st
 from urllib3.util.retry import Retry
 
-VERSION = "2.5"
+VERSION = "2.6"
 st.set_page_config(
     page_title=f"Polymarket Backtest Extractor v{VERSION}",
     page_icon="🧬",
@@ -440,6 +447,7 @@ def process_backtest_ledger(
             "clean_roi_pct": 0.0, "clean_winrate": 0.0, "clean_trades": 0,
             "open_count": 0, "open_cost": 0.0, "open_unrealized_pnl": 0.0,
             "fixed_zero_loss_count": 0, "fixed_zero_loss_usdc": 0.0, "norm_price_count": 0,
+            "fixed_lost_fee_count": 0, "fixed_lost_fee_usdc": 0.0, "cleared_stale_hold_count": 0,
             "detected_profile_name": "", "is_truncated": is_truncated,
             "pos_truncated": pos_truncated, "act_truncated": act_truncated,
         }
@@ -601,7 +609,7 @@ def process_backtest_ledger(
             df["merge_count"] = 0
             df["last_merge_ts"] = np.nan
 
-        # [VÁ LỖI #1] Tổng hợp sự kiện REDEEM từ /v2/activity để đối chiếu payout thực nhận
+        # [VÁ LỖI #1 v2.5] Tổng hợp sự kiện REDEEM từ /v2/activity để đối chiếu payout thực nhận
         redeems = adf[(adf["act_type"] == "REDEEM") & (adf["act_cid"] != "")]
         if not redeems.empty:
             rd_agg = redeems.groupby("act_cid", as_index=False).agg(
@@ -688,7 +696,7 @@ def process_backtest_ledger(
     )
     df = df[non_dust_mask].reset_index(drop=True)
 
-    # Tách thời gian thực (tránh lỗi hold_hours = 0.0 giả khi thiếu Activity)
+    # Tách thời gian thực (tránh lỗi hold_hours = 0.0 giả khi thiếu Activity hoặc REDEEMABLE_LOST chưa chốt mốc Resolve)
     true_entry_ts = df["first_buy_ts"].fillna(df["first_split_ts"]).fillna(df["pos_first_ts"])
     true_exit_ts = df["pos_last_ts"].fillna(df["last_merge_ts"]).fillna(df["last_sell_ts"])
 
@@ -702,8 +710,22 @@ def process_backtest_ledger(
     )
     df["accum_hours"] = pd.Series(df["accum_hours"], index=df.index).round(1)
 
+    # [VÁ #3 v2.6] Chặn hold_hours giả (= accum_hours / 0.0h) khi REDEEMABLE_LOST chưa có mốc Resolve
+    stale_lost_exit = (
+        (df["status"] == "REDEEMABLE_LOST")
+        & (df["sell_count"] == 0)
+        & df["last_buy_ts"].notna()
+        & true_exit_ts.notna()
+        & (true_exit_ts <= df["last_buy_ts"] + 60.0)
+    )
+    cleared_stale_hold_count = int(stale_lost_exit.sum())
+
     df["hold_hours"] = np.where(
-        (df["status"] != "OPEN") & true_entry_ts.notna() & true_exit_ts.notna() & (true_exit_ts >= true_entry_ts),
+        (df["status"] != "OPEN")
+        & (~stale_lost_exit)
+        & true_entry_ts.notna()
+        & true_exit_ts.notna()
+        & (true_exit_ts >= true_entry_ts),
         ((true_exit_ts - true_entry_ts) / 3600.0).clip(lower=0.0),
         np.nan,
     )
@@ -747,7 +769,7 @@ def process_backtest_ledger(
     )
     raw_shares_s = pd.Series(raw_shares, index=df.index).fillna(0.0)
 
-    # [VÁ LỖI #2] Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares)
+    # [VÁ LỖI #2 v2.5] Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares)
     # Khắc phục lệch chuẩn .xx99 giữa status=CLOSED (sau phí) và status=REDEEMABLE/OPEN (trước phí)
     eff_p_unrounded = np.where(raw_shares_s > 0.1, df["true_cost"] / raw_shares_s.replace(0, np.nan), np.nan)
     eff_p_s = pd.Series(eff_p_unrounded, index=df.index)
@@ -776,16 +798,21 @@ def process_backtest_ledger(
     df["cur_size"] = np.where(is_open, df["current_size"].round(1), np.nan)
     df["cur_price"] = np.where(is_open, open_cur_p.round(3), np.nan)
 
-    # Lọc dust < $10 khi gắn nhãn Hedge 2 đầu trên cùng condition_id (tính trước khi vá zero-PnL)
-    cid_outcomes = (
-        df[(df["condition_id"] != "") & (df["true_cost"] >= 10.0)]
-        .groupby("condition_id")["outcome"]
-        .nunique()
-    )
-    hedged_set = set(cid_outcomes[cid_outcomes >= 2].index)
+    # [VÁ #1 v2.6] Bắt Hedge 2 đầu cỡ nhỏ theo ngưỡng linh hoạt (tính trước khi vá zero-PnL)
+    # Yêu cầu mỗi chiều >= $0.50 và chân nhỏ >= $1.00 hoặc đạt >= 10% chân lớn (chống bỏ sót Hedge $2-$9)
+    hedged_set: set[str] = set()
+    valid_hedge_legs = df[(df["condition_id"] != "") & (df["true_cost"] >= 0.50)]
+    for cid_val, grp in valid_hedge_legs.groupby("condition_id", sort=False):
+        if grp["outcome"].nunique() < 2:
+            continue
+        leg_costs = grp.groupby("outcome")["true_cost"].sum()
+        min_leg = float(leg_costs.min())
+        max_leg = float(leg_costs.max())
+        if min_leg >= 1.00 or (max_leg > 0.0 and (min_leg / max_leg) >= 0.10):
+            hedged_set.add(cid_val)
     df["is_hedged"] = df["condition_id"].isin(hedged_set)
 
-    # [VÁ LỖI #1] Khôi phục kèo thua đã đóng bị API trả realized_pnl = $0.00 (chống dương ảo)
+    # [VÁ LỖI #1 v2.5] Khôi phục kèo thua đã đóng bị API trả realized_pnl = $0.00 (chống dương ảo)
     safe_p_norm = df["avg_price"].clip(0.001, 0.9999)
     implied_win_pnl = df["true_cost"] * (1.0 - safe_p_norm) / safe_p_norm
     zero_pnl_closed_cand = (
@@ -815,6 +842,32 @@ def process_backtest_ledger(
         df["act_redeem_usdc"] - df["true_cost"],
         np.where(zero_pnl_true_loss, -df["true_cost"], df["realized_pnl"]),
     )
+
+    # [VÁ #2 v2.6] Đồng bộ phần phí Taker bị hụt trên REDEEMABLE_LOST mới chưa chốt realized_pnl
+    # Giữ nguyên hệ thức total_pnl = realized_pnl + unrealized_pnl bằng cách cập nhật unrealized_pnl
+    lost_fee_gap = (df["realized_pnl"] + df["unrealized_pnl"]) + df["true_cost"]
+    max_taker_fee_cap = np.maximum(0.25, df["true_cost"] * 0.055 * (1.0 - df["avg_price"].clip(0.0, 0.99)) + 0.05)
+    fix_lost_fee_mask = (
+        (not act_truncated)
+        & (df["status"] == "REDEEMABLE_LOST")
+        & (df["record_type"] == "SETTLED_CLOB")
+        & (df["sell_count"] == 0)
+        & (df["split_count"] == 0)
+        & (df["merge_count"] == 0)
+        & (df["realized_pnl"].abs() < 1e-6)
+        & (df["true_cost"] > 0.05)
+        & ((df["realized_pnl"] + df["unrealized_pnl"]) < -0.01)
+        & (lost_fee_gap > 0.02)
+        & (lost_fee_gap <= max_taker_fee_cap)
+    )
+    fixed_lost_fee_count = int(fix_lost_fee_mask.sum())
+    fixed_lost_fee_usdc = round(float(lost_fee_gap[fix_lost_fee_mask].sum()), 2)
+    if fixed_lost_fee_count > 0:
+        df["unrealized_pnl"] = np.where(
+            fix_lost_fee_mask,
+            -df["true_cost"] - df["realized_pnl"],
+            df["unrealized_pnl"],
+        )
 
     # Làm tròn tài chính chuẩn hóa
     df["avg_price"] = df["avg_price"].round(4)
@@ -896,6 +949,9 @@ def process_backtest_ledger(
         "fixed_zero_loss_count": fixed_zero_loss_count,
         "fixed_zero_loss_usdc": fixed_zero_loss_usdc,
         "norm_price_count": norm_price_count,
+        "fixed_lost_fee_count": fixed_lost_fee_count,
+        "fixed_lost_fee_usdc": fixed_lost_fee_usdc,
+        "cleared_stale_hold_count": cleared_stale_hold_count,
         "detected_profile_name": detected_profile_name,
         "is_truncated": is_truncated, "pos_truncated": pos_truncated, "act_truncated": act_truncated,
     }
@@ -1061,7 +1117,7 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncat
 # ======================== UI ========================
 def render_ui() -> None:
     st.title(f"🧬 Polymarket Backtest Extractor v{VERSION}")
-    st.caption("Xuất 1 file CSV chuẩn hóa 24 cột (đủ Clean + OPEN) đã vá lỗi PnL $0 & đồng bộ giá sau phí.")
+    st.caption("Xuất 1 file CSV chuẩn hóa 24 cột (đủ Clean + OPEN) đã vá lỗi PnL $0, giá sau phí, Hedge nhỏ & REDEEMABLE_LOST.")
 
     col_w, col_n = st.columns([2.2, 1.3])
     wallet_input = col_w.text_input("Địa chỉ ví (0x...) hoặc @username", value=DEFAULT_WALLET)
@@ -1090,7 +1146,7 @@ def render_ui() -> None:
                         auto_name,
                     )
 
-                st.session_state["backtest_pack_v25"] = {
+                st.session_state["backtest_pack_v26"] = {
                     "ledger_df": ledger_df,
                     "summary": summary,
                     "resolved_wallet": resolved_wallet,
@@ -1100,8 +1156,8 @@ def render_ui() -> None:
                 st.error(f"Lỗi gọi API: {e}")
                 st.stop()
 
-    if "backtest_pack_v25" in st.session_state:
-        pack = st.session_state["backtest_pack_v25"]
+    if "backtest_pack_v26" in st.session_state:
+        pack = st.session_state["backtest_pack_v26"]
         ledger_df: pd.DataFrame = pack["ledger_df"]
         summary: dict = pack["summary"]
         resolved_wallet: str = pack["resolved_wallet"]
@@ -1134,6 +1190,12 @@ def render_ui() -> None:
                 )
             if summary.get("norm_price_count", 0) > 0:
                 fix_notes.append(f"📐 Chuẩn hóa giá sau phí **{summary['norm_price_count']}** dòng")
+            if summary.get("fixed_lost_fee_count", 0) > 0:
+                fix_notes.append(
+                    f"🧾 Đồng bộ phí Taker **{summary['fixed_lost_fee_count']}** kèo `L` mới (`-${summary['fixed_lost_fee_usdc']:,.2f}`)"
+                )
+            if summary.get("cleared_stale_hold_count", 0) > 0:
+                fix_notes.append(f"⏱️ Khử `hold_hours` giả **{summary['cleared_stale_hold_count']}** kèo `L`")
             fix_suffix = (" • " + " • ".join(fix_notes)) if fix_notes else ""
 
             st.caption(
