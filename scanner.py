@@ -1,20 +1,18 @@
-"""Polymarket Backtest Extractor v2.6 — AI-Audit Single-CSV Edition.
+"""Polymarket Backtest Extractor v2.7 — AI-Audit Single-CSV + Two-Way CLOB Drift Edition.
 
-Nâng cấp từ v2.5 (vá 3 lỗi biên phát hiện khi kiểm toán sổ cái thực tế):
-- Vá #1 (is_hedged cỡ nhỏ): bỏ sàn cứng $10 gây sót Hedge 2 đầu quy mô $2-$9; gắn cờ khi cả 2 chiều
-  cùng condition_id đều >= $0.50 và chân nhỏ >= $1.00 (hoặc >= 10% chân lớn), chống bỏ sót Hedge nhỏ
-  mà không gắn nhầm bụi vài cent.
-- Vá #2 (phí Taker bị hụt trên REDEEMABLE_LOST mới): khi API chưa chốt sự kiện tất toán cuối lên
-  realized_pnl (realized_pnl == 0, sell_count == 0, not act_truncated), đồng bộ lại unrealized_pnl
-  để total_pnl = realized_pnl + unrealized_pnl = -true_cost trong biên phí Taker hợp lệ (<= 5.5%).
-- Vá #3 (hold_hours giả trên REDEEMABLE_LOST mới): gán hold_hours = NaN khi status=REDEEMABLE_LOST
-  có last_event_at chưa vượt quá last_buy_ts + 60s (tránh lệch hold_hours = 0.0h / accum_hours làm
-  nhiễu bộ lọc Live-betting < 1.5h).
+Nâng cấp từ v2.6:
+- Tích hợp kiểm định trượt giá CLOB 2 chiều (BUY & SELL) chạy theo yêu cầu (on-demand) ngay trên dữ liệu
+  /v2/activity đã kéo sẵn (0 lời gọi /v2/activity phát sinh, không làm chậm bước xuất CSV gốc 24 cột).
+- Chiều MUA (giống cơ chế CLOB của Finder): đo BuyDrift +1m / +5m, CLV_60s và tỷ lệ Buy-Maker%.
+- Chiều BÁN (mới): gom các lệnh bán xé nhỏ trong cửa sổ 10 phút thành 1 sự kiện bán VWAP, đối chiếu trực tiếp
+  với giá vốn avg_price của đúng token_id trong sổ cái để tách chính xác CUT_LOSS (bán lỗ) vs TAKE_PROFIT
+  (chốt lời sớm < 98¢), đo SellDrift +1m / +5m / +15m / +30m và tỷ lệ Sell-Maker%.
+- Tự động chèn 2 dòng tóm tắt CLOB Buy/Sell Drift vào khung Audit Digest (~600 tokens) sau khi bấm đo.
 
-Kế thừa toàn bộ bản vá cốt lõi từ v2.5:
-- Khôi phục kèo thua đã đóng bị trả $0.00 (đối chiếu REDEEM trong /v2/activity + ngưỡng >= $0.10).
-- Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares) trong biên (+0.02¢, +2.5¢].
-- Phân tách rạch ròi status=R (REDEEMABLE thắng chờ Claim) vs status=L (REDEEMABLE_LOST thua).
+Kế thừa toàn bộ bản vá cốt lõi từ v2.6 & v2.5:
+- Vá Hedge 2 đầu cỡ nhỏ ($2-$9), đồng bộ phí Taker REDEEMABLE_LOST mới, khử hold_hours giả trên L mới.
+- Khôi phục kèo thua $0.00 qua REDEEM, chuẩn hóa avg_price sau phí, tách rạch ròi R vs L.
+- Tuân thủ tuyệt đối Polymarket Data API v2 (Cursor-only, total_pnl = realized_pnl + unrealized_pnl).
 """
 
 from __future__ import annotations
@@ -32,7 +30,7 @@ from requests.adapters import HTTPAdapter
 import streamlit as st
 from urllib3.util.retry import Retry
 
-VERSION = "2.6"
+VERSION = "2.7"
 st.set_page_config(
     page_title=f"Polymarket Backtest Extractor v{VERSION}",
     page_icon="🧬",
@@ -42,6 +40,7 @@ st.set_page_config(
 # ======================== CONSTANTS ========================
 BASE_V2_URL = "https://data-api.polymarket.com/v2"
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
+CLOB_HIST_URL = "https://clob.polymarket.com/prices-history"
 POSITIONS_URL = f"{BASE_V2_URL}/positions"
 ACTIVITY_URL = f"{BASE_V2_URL}/activity"
 DEFAULT_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
@@ -431,6 +430,92 @@ def _collapse_split_merge_group(g: pd.DataFrame) -> pd.Series:
     return row
 
 
+def _extract_clob_trade_pool(act_rows: list[dict], token_meta: dict[str, dict]) -> list[dict]:
+    """Chuẩn bị danh sách lệnh BUY/SELL sạch từ /v2/activity để dùng cho CLOB Drift Probe (0 API phát sinh)."""
+    if not act_rows:
+        return []
+
+    raw_fills: list[dict] = []
+    for a in act_rows:
+        atype = str(a.get("type") or a.get("activity_type") or "TRADE").upper()
+        if atype != "TRADE":
+            continue
+        side = str(a.get("side") or "").upper()
+        if side not in ("BUY", "SELL"):
+            continue
+        tk = str(a.get("token_id") or a.get("asset") or a.get("asset_id") or "").strip()
+        if not tk:
+            continue
+        ts = to_epoch(a.get("timestamp") or a.get("created_at"))
+        if pd.isna(ts) or ts <= 0:
+            continue
+        try:
+            price = float(a.get("price") or 0.0)
+            size = float(a.get("size") or 0.0)
+            usdc = float(a.get("usdc_size") or a.get("amount_usdc") or a.get("amount") or 0.0)
+        except Exception:
+            continue
+        if usdc <= 0 and price > 0 and size > 0:
+            usdc = price * size
+        if not (0.03 <= price <= 0.97) or usdc <= 0:
+            continue
+
+        meta = token_meta.get(tk, {})
+        title = meta.get("title") or clean_title_for_ai(str(a.get("title") or a.get("question") or ""))
+        mtype = meta.get("market_type") or parse_market_type(title)
+        raw_fills.append(
+            {
+                "token_id": tk,
+                "side": side,
+                "ts": int(ts),
+                "price": price,
+                "size": size if size > 0 else (usdc / price),
+                "usdc": usdc,
+                "title": title,
+                "market_type": mtype,
+                "avg_buy_price": meta.get("avg_price", np.nan),
+                "is_hedged": int(meta.get("is_hedged", 0)),
+            }
+        )
+
+    if not raw_fills:
+        return []
+
+    # Gom các mảnh khớp cùng (token_id, side) trong cửa sổ 10 phút thành 1 sự kiện VWAP
+    buckets: dict[tuple[str, str, int], list[dict]] = {}
+    for f in raw_fills:
+        key = (f["token_id"], f["side"], f["ts"] // 600)
+        buckets.setdefault(key, []).append(f)
+
+    events: list[dict] = []
+    for (tk, side, _win), grp in buckets.items():
+        grp.sort(key=lambda x: x["ts"])
+        tot_sz = sum(x["size"] for x in grp)
+        tot_usdc = sum(x["usdc"] for x in grp)
+        vwap_p = (tot_usdc / tot_sz) if tot_sz > 0 else grp[0]["price"]
+        if not (0.03 <= vwap_p <= 0.97):
+            continue
+        first = grp[0]
+        events.append(
+            {
+                "token_id": tk,
+                "side": side,
+                "ts": int(first["ts"]),
+                "last_ts": int(grp[-1]["ts"]),
+                "price": float(vwap_p),
+                "usdc": float(tot_usdc),
+                "fills": len(grp),
+                "title": first["title"],
+                "market_type": first["market_type"],
+                "avg_buy_price": first["avg_buy_price"],
+                "is_hedged": first["is_hedged"],
+            }
+        )
+
+    events.sort(key=lambda x: x["ts"], reverse=True)
+    return events
+
+
 def process_backtest_ledger(
     raw_positions: list[dict],
     act_rows: list[dict],
@@ -450,6 +535,7 @@ def process_backtest_ledger(
             "fixed_lost_fee_count": 0, "fixed_lost_fee_usdc": 0.0, "cleared_stale_hold_count": 0,
             "detected_profile_name": "", "is_truncated": is_truncated,
             "pos_truncated": pos_truncated, "act_truncated": act_truncated,
+            "clob_trade_pool": [],
         }
 
     detected_profile_name = ""
@@ -472,7 +558,6 @@ def process_backtest_ledger(
 
     api_status = col(df, ["status"], "").astype(str).str.upper().str.strip()
     queried_status = col(df, ["_queried_status"], "CLOSED").astype(str).str.upper().str.strip()
-    # [VÁ LỖI #4] Giữ đúng REDEEMABLE_LOST nếu API payload ghi chung là REDEEMABLE
     df["status"] = np.where(
         (queried_status == "REDEEMABLE_LOST") & (api_status.isin(["", "REDEEMABLE"])),
         "REDEEMABLE_LOST",
@@ -515,7 +600,6 @@ def process_backtest_ledger(
     df["unrealized_pnl"] = unrealized_s
     df["total_pnl"] = df["realized_pnl"] + df["unrealized_pnl"]
 
-    # [VÁ LỖI #4 bổ sung] Tách rõ REDEEMABLE thua thành REDEEMABLE_LOST (L)
     is_redeem_lost = (
         (df["status"] == "REDEEMABLE")
         & (df["total_pnl"] < -0.01)
@@ -609,7 +693,6 @@ def process_backtest_ledger(
             df["merge_count"] = 0
             df["last_merge_ts"] = np.nan
 
-        # [VÁ LỖI #1 v2.5] Tổng hợp sự kiện REDEEM từ /v2/activity để đối chiếu payout thực nhận
         redeems = adf[(adf["act_type"] == "REDEEM") & (adf["act_cid"] != "")]
         if not redeems.empty:
             rd_agg = redeems.groupby("act_cid", as_index=False).agg(
@@ -696,7 +779,7 @@ def process_backtest_ledger(
     )
     df = df[non_dust_mask].reset_index(drop=True)
 
-    # Tách thời gian thực (tránh lỗi hold_hours = 0.0 giả khi thiếu Activity hoặc REDEEMABLE_LOST chưa chốt mốc Resolve)
+    # Tách thời gian thực
     true_entry_ts = df["first_buy_ts"].fillna(df["first_split_ts"]).fillna(df["pos_first_ts"])
     true_exit_ts = df["pos_last_ts"].fillna(df["last_merge_ts"]).fillna(df["last_sell_ts"])
 
@@ -710,7 +793,6 @@ def process_backtest_ledger(
     )
     df["accum_hours"] = pd.Series(df["accum_hours"], index=df.index).round(1)
 
-    # [VÁ #3 v2.6] Chặn hold_hours giả (= accum_hours / 0.0h) khi REDEEMABLE_LOST chưa có mốc Resolve
     stale_lost_exit = (
         (df["status"] == "REDEEMABLE_LOST")
         & (df["sell_count"] == 0)
@@ -752,7 +834,6 @@ def process_backtest_ledger(
         np.where(has_split_merge, "SETTLED_SPLIT_MERGE", np.where(is_valid_clob_price, "SETTLED_CLOB", "SETTLED_ESTIMATED")),
     )
 
-    # Số Shares chưa làm tròn (dùng để chuẩn hóa giá thực sau phí trước khi làm tròn xuất CSV)
     safe_p = np.where(df["avg_price"] > 0.001, df["avg_price"], np.nan)
     raw_shares = np.where(
         df["act_buy_shares"] > 0,
@@ -769,8 +850,6 @@ def process_backtest_ledger(
     )
     raw_shares_s = pd.Series(raw_shares, index=df.index).fillna(0.0)
 
-    # [VÁ LỖI #2 v2.5] Chuẩn hóa avg_price đồng nhất về giá thực sau phí (true_cost / unrounded_shares)
-    # Khắc phục lệch chuẩn .xx99 giữa status=CLOSED (sau phí) và status=REDEEMABLE/OPEN (trước phí)
     eff_p_unrounded = np.where(raw_shares_s > 0.1, df["true_cost"] / raw_shares_s.replace(0, np.nan), np.nan)
     eff_p_s = pd.Series(eff_p_unrounded, index=df.index)
     price_fee_gap = eff_p_s - df["avg_price"]
@@ -790,7 +869,6 @@ def process_backtest_ledger(
     df["avg_price"] = np.where(need_price_norm, eff_p_s, df["avg_price"])
     df["shares"] = raw_shares_s.round(1)
 
-    # Trạng thái mark-to-market riêng cho nhóm OPEN
     safe_cur_size = np.where(df["current_size"] > 0, df["current_size"], np.nan)
     derived_cur_p = pd.Series(df["current_value"] / safe_cur_size, index=df.index).clip(0.0, 1.0)
     valid_api_p = df["cur_price_api"].where((df["cur_price_api"] >= 0.0) & (df["cur_price_api"] <= 1.0))
@@ -798,8 +876,6 @@ def process_backtest_ledger(
     df["cur_size"] = np.where(is_open, df["current_size"].round(1), np.nan)
     df["cur_price"] = np.where(is_open, open_cur_p.round(3), np.nan)
 
-    # [VÁ #1 v2.6] Bắt Hedge 2 đầu cỡ nhỏ theo ngưỡng linh hoạt (tính trước khi vá zero-PnL)
-    # Yêu cầu mỗi chiều >= $0.50 và chân nhỏ >= $1.00 hoặc đạt >= 10% chân lớn (chống bỏ sót Hedge $2-$9)
     hedged_set: set[str] = set()
     valid_hedge_legs = df[(df["condition_id"] != "") & (df["true_cost"] >= 0.50)]
     for cid_val, grp in valid_hedge_legs.groupby("condition_id", sort=False):
@@ -812,7 +888,6 @@ def process_backtest_ledger(
             hedged_set.add(cid_val)
     df["is_hedged"] = df["condition_id"].isin(hedged_set)
 
-    # [VÁ LỖI #1 v2.5] Khôi phục kèo thua đã đóng bị API trả realized_pnl = $0.00 (chống dương ảo)
     safe_p_norm = df["avg_price"].clip(0.001, 0.9999)
     implied_win_pnl = df["true_cost"] * (1.0 - safe_p_norm) / safe_p_norm
     zero_pnl_closed_cand = (
@@ -830,7 +905,6 @@ def process_backtest_ledger(
         & (df["avg_price"] < 0.985)
         & (implied_win_pnl >= 0.10)
     )
-    # Nếu có REDEEM payout thật >= 50% vốn -> kèo thắng thiếu realized_pnl; ngược lại -> thua trắng -true_cost
     zero_pnl_rescue_win = zero_pnl_closed_cand & (df["act_redeem_usdc"] >= df["true_cost"] * 0.5)
     zero_pnl_true_loss = zero_pnl_closed_cand & (~zero_pnl_rescue_win)
 
@@ -843,8 +917,6 @@ def process_backtest_ledger(
         np.where(zero_pnl_true_loss, -df["true_cost"], df["realized_pnl"]),
     )
 
-    # [VÁ #2 v2.6] Đồng bộ phần phí Taker bị hụt trên REDEEMABLE_LOST mới chưa chốt realized_pnl
-    # Giữ nguyên hệ thức total_pnl = realized_pnl + unrealized_pnl bằng cách cập nhật unrealized_pnl
     lost_fee_gap = (df["realized_pnl"] + df["unrealized_pnl"]) + df["true_cost"]
     max_taker_fee_cap = np.maximum(0.25, df["true_cost"] * 0.055 * (1.0 - df["avg_price"].clip(0.0, 0.99)) + 0.05)
     fix_lost_fee_mask = (
@@ -869,7 +941,6 @@ def process_backtest_ledger(
             df["unrealized_pnl"],
         )
 
-    # Làm tròn tài chính chuẩn hóa
     df["avg_price"] = df["avg_price"].round(4)
     df["true_cost"] = df["true_cost"].round(2)
     df["realized_pnl"] = df["realized_pnl"].round(2)
@@ -881,7 +952,17 @@ def process_backtest_ledger(
     df["tournament"] = df["title"].apply(parse_tournament)
     df["event_key"] = df.apply(build_event_key, axis=1)
 
-    # Gộp 2 chân SPLIT/MERGE theo condition_id (Cách C)
+    # [MỚI v2.7] Lưu metadata theo token_id trước khi gộp SPLIT/MERGE để phục vụ CLOB Probe (tách CUT_LOSS chính xác)
+    token_meta: dict[str, dict] = {}
+    for _, r in df[df["token_id"] != ""].iterrows():
+        token_meta[str(r["token_id"])] = {
+            "avg_price": float(r["avg_price"]) if pd.notna(r["avg_price"]) else np.nan,
+            "market_type": str(r["market_type"]),
+            "title": str(r["title"]),
+            "is_hedged": int(bool(r["is_hedged"])),
+        }
+    clob_trade_pool = _extract_clob_trade_pool(act_rows, token_meta)
+
     sm_mask = (df["record_type"] == "SETTLED_SPLIT_MERGE") & (df["condition_id"] != "")
     sm_df = df[sm_mask].copy()
     other_df = df[~sm_mask].copy()
@@ -897,7 +978,6 @@ def process_backtest_ledger(
 
     df = df.sort_values("first_ts", ascending=True, na_position="last").reset_index(drop=True)
 
-    # Gán khóa số nguyên tuần tự event_id (1..K) và mkt_id (1..M) thay thế chuỗi hex dài
     ev_keys = df["event_key"].astype(str)
     ev_map = {k: i + 1 for i, k in enumerate(ev_keys.unique())}
     df["event_id"] = ev_keys.map(ev_map).astype(int)
@@ -907,7 +987,6 @@ def process_backtest_ledger(
     mkt_map = {k: i + 1 for i, k in enumerate(mkt_series.unique())}
     df["mkt_id"] = mkt_series.map(mkt_map).astype(int)
 
-    # Chuẩn hóa mã ngắn gọn cho AI-Audit CSV
     df["is_clean"] = (~df["record_type"].isin(["OPEN", "SETTLED_ESTIMATED"])).astype(int)
     df["is_hedged"] = df["is_hedged"].fillna(False).astype(int)
     df["status"] = df["status"].replace(STATUS_CODE_MAP)
@@ -954,6 +1033,7 @@ def process_backtest_ledger(
         "cleared_stale_hold_count": cleared_stale_hold_count,
         "detected_profile_name": detected_profile_name,
         "is_truncated": is_truncated, "pos_truncated": pos_truncated, "act_truncated": act_truncated,
+        "clob_trade_pool": clob_trade_pool,
     }
     return out_df, summary
 
@@ -983,9 +1063,259 @@ def build_backtest_ledger(wallet: str) -> tuple[pd.DataFrame, dict]:
     return process_backtest_ledger(raw_positions, act_rows, pos_truncated=pos_truncated, act_truncated=act_truncated)
 
 
+# ======================== TWO-WAY CLOB DRIFT PROBE (BUY + SELL) ========================
+def _fetch_clob_history(token_id: str, start_ts: int, end_ts: int) -> list[dict]:
+    """Kéo nến giá 1 phút từ CLOB /prices-history (dùng lại Session Keep-Alive + Retry)."""
+    sess = get_http_session()
+    try:
+        r = sess.get(
+            CLOB_HIST_URL,
+            params={"market": token_id, "startTs": int(start_ts), "endTs": int(end_ts), "fidelity": 1},
+            timeout=15,
+        )
+        if not r.ok:
+            return []
+        return (r.json() or {}).get("history") or []
+    except Exception:
+        return []
+
+
+def _probe_single_event(ev: dict) -> dict | None:
+    """Đo độ trượt giá CLOB cho 1 sự kiện BUY hoặc SELL. Quy ước: drift > 0 luôn là bất lợi cho người copy."""
+    side = ev["side"]
+    ts = int(ev["ts"])
+    p_ev = float(ev["price"])
+    avg_b = ev.get("avg_buy_price", np.nan)
+    win_after = 7200 if side == "BUY" else 2400
+
+    hist = _fetch_clob_history(ev["token_id"], ts - 300, ts + win_after)
+    pts = sorted(
+        (int(h["t"]), float(h["p"]))
+        for h in hist
+        if h.get("t") is not None and h.get("p") is not None
+    )
+    if len(pts) < 3:
+        return None
+
+    p_pre = next((p for t, p in reversed(pts) if t <= ts), None)
+    p1 = next((p for t, p in pts if t >= ts + 60), None)
+    p5 = next((p for t, p in pts if t >= ts + 300), None)
+    if p1 is None:
+        return None
+
+    time_vn = datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%m-%d %H:%M")
+
+    if side == "BUY":
+        nt = [(t, p) for t, p in pts if t >= ts + 60 and 0.03 <= p <= 0.97]
+        p_ref = (
+            next((p for t, p in nt if t >= ts + 3600), None)
+            if (len(nt) >= 2 and nt[len(nt) // 2][0] >= ts + 3600)
+            else (nt[len(nt) // 2][1] if len(nt) >= 2 else None)
+        )
+        pre_edge = (p_ev - p_pre) * 100.0 if p_pre is not None else np.nan
+        return {
+            "time_vn": time_vn,
+            "side": "BUY",
+            "bucket": "BUY",
+            "market_type": ev["market_type"],
+            "title": ev["title"][:65],
+            "price_c": round(p_ev * 100.0, 1),
+            "avg_buy_c": round(float(avg_b) * 100.0, 1) if pd.notna(avg_b) and avg_b > 0 else round(p_ev * 100.0, 1),
+            "usdc": round(float(ev["usdc"]), 1),
+            "fills": int(ev["fills"]),
+            "is_maker": int(pre_edge < -0.5) if pd.notna(pre_edge) else np.nan,
+            "pre_edge_c": round(pre_edge, 2) if pd.notna(pre_edge) else np.nan,
+            "drift_1m_c": round((p1 - p_ev) * 100.0, 2),
+            "drift_5m_c": round((p5 - p_ev) * 100.0, 2) if p5 is not None else np.nan,
+            "drift_15m_c": np.nan,
+            "drift_30m_c": np.nan,
+            "clv_60s_c": round((p_ref - p1) * 100.0, 2) if p_ref is not None else np.nan,
+        }
+
+    # Chiều SELL: giá rơi thêm (p_ev - p_future > 0) = trượt giá bất lợi cho người bán sau
+    p15 = next((p for t, p in pts if t >= ts + 900), None)
+    p30 = next((p for t, p in pts if t >= ts + 1800), None)
+    pre_edge = (p_ev - p_pre) * 100.0 if p_pre is not None else np.nan
+    if pd.notna(avg_b) and float(avg_b) > 0:
+        bucket = "CUT_LOSS" if p_ev < (float(avg_b) - 0.005) else "TAKE_PROFIT"
+    else:
+        bucket = "CUT_LOSS" if p_ev < 0.48 else "TAKE_PROFIT"
+
+    return {
+        "time_vn": time_vn,
+        "side": "SELL",
+        "bucket": bucket,
+        "market_type": ev["market_type"],
+        "title": ev["title"][:65],
+        "price_c": round(p_ev * 100.0, 1),
+        "avg_buy_c": round(float(avg_b) * 100.0, 1) if pd.notna(avg_b) and float(avg_b) > 0 else np.nan,
+        "usdc": round(float(ev["usdc"]), 1),
+        "fills": int(ev["fills"]),
+        "is_maker": int(pre_edge > 0.5) if pd.notna(pre_edge) else np.nan,
+        "pre_edge_c": round(pre_edge, 2) if pd.notna(pre_edge) else np.nan,
+        "drift_1m_c": round((p_ev - p1) * 100.0, 2),
+        "drift_5m_c": round((p_ev - p5) * 100.0, 2) if p5 is not None else np.nan,
+        "drift_15m_c": round((p_ev - p15) * 100.0, 2) if p15 is not None else np.nan,
+        "drift_30m_c": round((p_ev - p30) * 100.0, 2) if p30 is not None else np.nan,
+        "clv_60s_c": np.nan,
+    }
+
+
+def summarize_clob_group(df: pd.DataFrame) -> dict:
+    if df.empty:
+        return {"n": 0}
+
+    def _med(col_name: str) -> float:
+        s = df[col_name].dropna()
+        return round(float(s.median()), 2) if not s.empty else np.nan
+
+    def _p75(col_name: str) -> float:
+        s = df[col_name].dropna()
+        return round(float(np.percentile(s, 75)), 2) if not s.empty else np.nan
+
+    mk = df["is_maker"].dropna()
+    return {
+        "n": int(len(df)),
+        "maker_pct": round(float(mk.mean() * 100.0), 1) if not mk.empty else np.nan,
+        "d1_med": _med("drift_1m_c"),
+        "d1_p75": _p75("drift_1m_c"),
+        "d5_med": _med("drift_5m_c"),
+        "d5_p75": _p75("drift_5m_c"),
+        "d15_med": _med("drift_15m_c"),
+        "d30_med": _med("drift_30m_c"),
+        "clv_med": _med("clv_60s_c"),
+    }
+
+
+def run_two_way_clob_probe(
+    trade_pool: list[dict],
+    max_buy: int = 25,
+    max_sell: int = 40,
+    market_filter: str = "ALL",
+    exclude_hedged: bool = True,
+    band_45_80_only: bool = False,
+) -> dict:
+    """Chạy đo CLOB 2 chiều (BUY + SELL) đa luồng với mức đồng thời bảo thủ (4 workers tránh 429)."""
+    now_ts = int(time.time())
+    seen_buy: set[str] = set()
+    seen_sell: set[str] = set()
+    buy_targets: list[dict] = []
+    sell_targets: list[dict] = []
+
+    for ev in trade_pool:
+        if exclude_hedged and ev.get("is_hedged") == 1:
+            continue
+        mtype = str(ev.get("market_type") or "")
+        if market_filter == "WEATHER_ONLY" and not mtype.startswith("WEATHER_"):
+            continue
+        if market_filter not in ("ALL", "WEATHER_ONLY") and mtype != market_filter:
+            continue
+
+        avg_b = ev.get("avg_buy_price", np.nan)
+        ref_buy_p = float(avg_b) if (pd.notna(avg_b) and float(avg_b) > 0) else float(ev["price"])
+        if band_45_80_only and not (0.45 <= ref_buy_p <= 0.80):
+            continue
+
+        tk = ev["token_id"]
+        if ev["side"] == "BUY":
+            if len(buy_targets) < max_buy and tk not in seen_buy and ev["ts"] <= now_ts - 360:
+                seen_buy.add(tk)
+                buy_targets.append(ev)
+        elif ev["side"] == "SELL":
+            if len(sell_targets) < max_sell and tk not in seen_sell and ev["ts"] <= now_ts - 1800:
+                seen_sell.add(tk)
+                sell_targets.append(ev)
+
+        if len(buy_targets) >= max_buy and len(sell_targets) >= max_sell:
+            break
+
+    targets = buy_targets + sell_targets
+    if not targets:
+        empty_df = pd.DataFrame()
+        return {
+            "detail_df": empty_df,
+            "buy_stats": {"n": 0},
+            "sell_all": {"n": 0},
+            "sell_cutloss": {"n": 0},
+            "sell_tp": {"n": 0},
+            "meta": {"market_filter": market_filter, "exclude_hedged": exclude_hedged, "band_45_80_only": band_45_80_only},
+        }
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = [r for r in pool.map(_probe_single_event, targets) if r is not None]
+
+    detail_df = pd.DataFrame(rows)
+    if detail_df.empty:
+        return {
+            "detail_df": detail_df,
+            "buy_stats": {"n": 0},
+            "sell_all": {"n": 0},
+            "sell_cutloss": {"n": 0},
+            "sell_tp": {"n": 0},
+            "meta": {"market_filter": market_filter, "exclude_hedged": exclude_hedged, "band_45_80_only": band_45_80_only},
+        }
+
+    buy_df = detail_df[detail_df["side"] == "BUY"]
+    sell_df = detail_df[detail_df["side"] == "SELL"]
+    return {
+        "detail_df": detail_df,
+        "buy_stats": summarize_clob_group(buy_df),
+        "sell_all": summarize_clob_group(sell_df),
+        "sell_cutloss": summarize_clob_group(sell_df[sell_df["bucket"] == "CUT_LOSS"]),
+        "sell_tp": summarize_clob_group(sell_df[sell_df["bucket"] == "TAKE_PROFIT"]),
+        "meta": {"market_filter": market_filter, "exclude_hedged": exclude_hedged, "band_45_80_only": band_45_80_only},
+    }
+
+
+def _fmt_c(val: float) -> str:
+    return f"{val:+.2f}c" if pd.notna(val) else "N/A"
+
+
+def format_clob_digest_block(clob_res: dict | None) -> str:
+    """Chuyển kết quả CLOB 2 chiều thành khối text ngắn gọn để ghép vào Audit Digest."""
+    if not clob_res:
+        return ""
+    bs = clob_res.get("buy_stats") or {}
+    sa = clob_res.get("sell_all") or {}
+    sc = clob_res.get("sell_cutloss") or {}
+    st_p = clob_res.get("sell_tp") or {}
+    if not bs.get("n") and not sa.get("n"):
+        return ""
+
+    lines = ["[CLOB Drift 2 Chiều (+ là bất lợi cho người copy)]"]
+    if bs.get("n", 0) > 0:
+        lines.append(
+            f"  - BUY (N={bs['n']}): +1m={_fmt_c(bs['d1_med'])} (P75 {_fmt_c(bs['d1_p75'])}), "
+            f"+5m={_fmt_c(bs['d5_med'])}, CLV_60s={_fmt_c(bs['clv_med'])}, Maker={bs['maker_pct']:.1f}%"
+        )
+    if sa.get("n", 0) > 0:
+        lines.append(
+            f"  - SELL ALL (N={sa['n']}): +1m={_fmt_c(sa['d1_med'])} (P75 {_fmt_c(sa['d1_p75'])}), "
+            f"+5m={_fmt_c(sa['d5_med'])}, +15m={_fmt_c(sa['d15_med'])}, +30m={_fmt_c(sa['d30_med'])}, "
+            f"SellMaker={sa['maker_pct']:.1f}%"
+        )
+    if sc.get("n", 0) > 0:
+        lines.append(
+            f"    • CUT_LOSS (N={sc['n']}): +1m={_fmt_c(sc['d1_med'])} (P75 {_fmt_c(sc['d1_p75'])}), "
+            f"+5m={_fmt_c(sc['d5_med'])}, +15m={_fmt_c(sc['d15_med'])}, SellMaker={sc['maker_pct']:.1f}%"
+        )
+    if st_p.get("n", 0) > 0:
+        lines.append(
+            f"    • TAKE_PROFIT (N={st_p['n']}): +1m={_fmt_c(st_p['d1_med'])} (P75 {_fmt_c(st_p['d1_p75'])}), "
+            f"+5m={_fmt_c(st_p['d5_med'])}, +15m={_fmt_c(st_p['d15_med'])}, SellMaker={st_p['maker_pct']:.1f}%"
+        )
+    return "\n".join(lines) + "\n"
+
+
 # ======================== COMPACT AUDIT DIGEST (~600 TOKENS) ========================
-def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncated: bool = False) -> str:
-    """Tóm tắt định lượng nhanh (~600 tokens) gồm Clean Backtest, OOS theo exit_time và trạng thái OPEN."""
+def build_ai_prompt_digest(
+    df: pd.DataFrame,
+    wallet: str,
+    label: str,
+    is_truncated: bool = False,
+    clob_res: dict | None = None,
+) -> str:
+    """Tóm tắt định lượng nhanh (~600 tokens) gồm Clean Backtest, OOS, OPEN và CLOB 2 chiều (nếu đã đo)."""
     now_str = datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M VN")
     clean = df[df["is_clean"] == 1].copy()
     open_df = df[df["status"] == "O"].copy()
@@ -1095,6 +1425,7 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncat
         if is_truncated
         else ""
     )
+    clob_block = format_clob_digest_block(clob_res)
 
     return (
         f"AUDIT SUMMARY v{VERSION} | {label} ({wallet}) | {now_str}\n"
@@ -1105,6 +1436,7 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncat
         f"Risk: PnL_exTop5=${ex_top5:+,.2f}, ZeroSell={zs_pct:.1f}% (ActCov {act_cov:.0f}%), "
         f"HedgeVol={hedge_share:.1f}%, MedAccum={med_accum_str}, MedHold={med_hold_str}\n"
         f"{open_line}"
+        f"{clob_block}"
         f"{oos_line}"
         f"[Theo Tháng]\n{_agg_table(clean, 'month', 6)}\n"
         f"[Theo Dải Giá]\n{_agg_table(clean, 'price_band', 5)}\n"
@@ -1117,7 +1449,7 @@ def build_ai_prompt_digest(df: pd.DataFrame, wallet: str, label: str, is_truncat
 # ======================== UI ========================
 def render_ui() -> None:
     st.title(f"🧬 Polymarket Backtest Extractor v{VERSION}")
-    st.caption("Xuất 1 file CSV chuẩn hóa 24 cột (đủ Clean + OPEN) đã vá lỗi PnL $0, giá sau phí, Hedge nhỏ & REDEEMABLE_LOST.")
+    st.caption("Xuất CSV chuẩn hóa 24 cột (Clean + OPEN) + Kiểm định trượt giá CLOB 2 chiều (Mua & Bán) trực tiếp.")
 
     col_w, col_n = st.columns([2.2, 1.3])
     wallet_input = col_w.text_input("Địa chỉ ví (0x...) hoặc @username", value=DEFAULT_WALLET)
@@ -1146,22 +1478,24 @@ def render_ui() -> None:
                         auto_name,
                     )
 
-                st.session_state["backtest_pack_v26"] = {
+                st.session_state["backtest_pack_v27"] = {
                     "ledger_df": ledger_df,
                     "summary": summary,
                     "resolved_wallet": resolved_wallet,
                     "auto_name": auto_name,
+                    "clob_res": None,
                 }
             except Exception as e:
                 st.error(f"Lỗi gọi API: {e}")
                 st.stop()
 
-    if "backtest_pack_v26" in st.session_state:
-        pack = st.session_state["backtest_pack_v26"]
+    if "backtest_pack_v27" in st.session_state:
+        pack = st.session_state["backtest_pack_v27"]
         ledger_df: pd.DataFrame = pack["ledger_df"]
         summary: dict = pack["summary"]
         resolved_wallet: str = pack["resolved_wallet"]
         auto_name: str = pack["auto_name"]
+        clob_res: dict | None = pack.get("clob_res")
 
         if ledger_df.empty:
             st.warning(f"Không có dữ liệu cho ví `{resolved_wallet}`.")
@@ -1230,12 +1564,116 @@ def render_ui() -> None:
                 use_container_width=True,
             )
 
+            # ======================== PHẦN MỚI v2.7: ĐO TRƯỢT GIÁ CLOB 2 CHIỀU ========================
+            st.divider()
+            st.subheader("📡 Kiểm định trượt giá CLOB 2 chiều (Sau khi ví MUA & BÁN)")
+            st.caption(
+                "Tái sử dụng trực tiếp `/v2/activity` đã kéo (0 call Activity mới). "
+                "Quy ước chung: số dương (`+`) là giá chạy **bất lợi** cho người copy đi sau."
+            )
+
+            trade_pool: list[dict] = summary.get("clob_trade_pool") or []
+            buy_avail = len({e["token_id"] for e in trade_pool if e["side"] == "BUY"})
+            sell_avail = len({e["token_id"] for e in trade_pool if e["side"] == "SELL"})
+
+            mtype_opts = ["ALL", "WEATHER_ONLY"] + sorted(
+                {str(e["market_type"]) for e in trade_pool if e.get("market_type")}
+            )
+            fc1, fc2, fc3 = st.columns([1.4, 1.0, 1.0])
+            sel_mtype = fc1.selectbox("Lọc loại thị trường", options=mtype_opts, index=0)
+            max_buy_n = fc2.number_input("Số mẫu MUA", min_value=5, max_value=60, value=25, step=5)
+            max_sell_n = fc3.number_input("Số mẫu BÁN sớm", min_value=5, max_value=80, value=40, step=5)
+
+            chk1, chk2 = st.columns(2)
+            excl_hedge = chk1.checkbox("Bỏ kèo Hedge (`is_hedged = 1`)", value=True)
+            band_45_80 = chk2.checkbox("Chỉ lọc kèo giá mua 45–80¢", value=True)
+
+            if st.button(
+                f"🔎 ĐO CLOB DRIFT MUA & BÁN (Có sẵn {buy_avail} market MUA / {sell_avail} market BÁN sớm)",
+                use_container_width=True,
+            ):
+                with st.spinner("Đang đối chiếu nến CLOB 1 phút (/prices-history) cho cả chiều MUA và BÁN..."):
+                    clob_res = run_two_way_clob_probe(
+                        trade_pool=trade_pool,
+                        max_buy=int(max_buy_n),
+                        max_sell=int(max_sell_n),
+                        market_filter=sel_mtype,
+                        exclude_hedged=excl_hedge,
+                        band_45_80_only=band_45_80,
+                    )
+                    pack["clob_res"] = clob_res
+
+            if clob_res is not None:
+                bs = clob_res["buy_stats"]
+                sa = clob_res["sell_all"]
+                sc = clob_res["sell_cutloss"]
+                stp = clob_res["sell_tp"]
+                detail_df: pd.DataFrame = clob_res["detail_df"]
+
+                if detail_df.empty:
+                    st.warning("Không có mẫu lệnh hợp lệ nào trả về đủ nến CLOB 1 phút trong bộ lọc hiện tại.")
+                else:
+                    col_b, col_s = st.columns(2)
+                    with col_b:
+                        st.markdown(f"**🟢 Chiều MUA (`N = {bs.get('n', 0)}`)**")
+                        if bs.get("n", 0) > 0:
+                            st.metric(
+                                "Buy Drift +1m (Med / P75)",
+                                f"{_fmt_c(bs['d1_med'])} / {_fmt_c(bs['d1_p75'])}",
+                                help="Dương = giá tăng thêm sau 1 phút (bất lợi khi mua sau).",
+                            )
+                            st.caption(
+                                f"• +5m: **{_fmt_c(bs['d5_med'])}** (P75 {_fmt_c(bs['d5_p75'])})\n"
+                                f"• CLV 60s: **{_fmt_c(bs['clv_med'])}**\n"
+                                f"• Buy-Maker %: **{bs['maker_pct']:.1f}%**"
+                            )
+                        else:
+                            st.caption("Không đủ mẫu MUA.")
+
+                    with col_s:
+                        st.markdown(f"**🔴 Chiều BÁN sớm <98¢ (`N = {sa.get('n', 0)}`)**")
+                        if sa.get("n", 0) > 0:
+                            st.metric(
+                                "Sell Drift +1m (Med / P75)",
+                                f"{_fmt_c(sa['d1_med'])} / {_fmt_c(sa['d1_p75'])}",
+                                help="Dương = giá rơi thêm sau 1 phút (bất lợi khi bán sau).",
+                            )
+                            st.caption(
+                                f"• +5m: **{_fmt_c(sa['d5_med'])}** • +15m: **{_fmt_c(sa['d15_med'])}** • +30m: **{_fmt_c(sa['d30_med'])}**\n"
+                                f"• Sell-Maker %: **{sa['maker_pct']:.1f}%**"
+                            )
+                        else:
+                            st.caption("Ví gần như Hold-to-Expiry (không có đủ mẫu bán sớm <98¢).")
+
+                    if sa.get("n", 0) > 0:
+                        split_rows = []
+                        for lbl, st_obj in [("Tất cả Bán sớm", sa), ("Cắt lỗ (CUT_LOSS)", sc), ("Chốt lời sớm (TAKE_PROFIT)", stp)]:
+                            if st_obj.get("n", 0) > 0:
+                                split_rows.append(
+                                    {
+                                        "Nhóm lệnh bán": lbl,
+                                        "N": st_obj["n"],
+                                        "Sell-Maker %": f"{st_obj['maker_pct']:.1f}%",
+                                        "+1m (Med)": _fmt_c(st_obj["d1_med"]),
+                                        "+1m (P75)": _fmt_c(st_obj["d1_p75"]),
+                                        "+5m (Med)": _fmt_c(st_obj["d5_med"]),
+                                        "+15m (Med)": _fmt_c(st_obj["d15_med"]),
+                                        "+30m (Med)": _fmt_c(st_obj["d30_med"]),
+                                    }
+                                )
+                        if split_rows:
+                            st.dataframe(pd.DataFrame(split_rows), use_container_width=True, hide_index=True)
+
+                    with st.expander(f"📋 Chi tiết từng lệnh đã đo CLOB ({len(detail_df)} mẫu)", expanded=False):
+                        st.dataframe(detail_df, use_container_width=True, hide_index=True)
+
             with st.expander("📋 Tóm tắt nhanh ~600 tokens (Tùy chọn copy hỏi nhanh không cần tải CSV)", expanded=False):
                 digest_txt = build_ai_prompt_digest(
                     ledger_df,
                     resolved_wallet,
                     final_label,
                     is_truncated=is_trunc,
+                    clob_res=clob_res,
                 )
                 st.code(digest_txt, language="text")
 
