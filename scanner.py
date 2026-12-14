@@ -1,6 +1,7 @@
 import math
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -24,7 +25,7 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
 VN_TZ = timezone(timedelta(hours=7))
 
-DELAY_HORIZONS = (2, 5, 9)  # Khóa trước 3 mốc (giờ) từ entry_time để chống Multiple Testing
+DELAY_HORIZONS = (2, 5, 9)  # Khóa cứng 3 mốc (giờ) để tránh Multiple Testing
 WEATHER_FEE_RATE = 0.01     # Phí Taker danh mục Weather: 1% * shares * p * (1 - p)
 HEDGE_MIN_USDC = 10.0
 
@@ -41,7 +42,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Delay-Auditor/1.0"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Delay-Auditor/1.1"})
     return sess
 
 
@@ -69,11 +70,15 @@ def to_epoch(val: Any) -> float | None:
         return None
 
 
+def fmt_ts_vn(ts: float | None) -> str:
+    if ts is None or math.isnan(ts):
+        return "—"
+    return datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%Y-%m-%d %H:%M")
+
+
 def extract_city(title: str) -> str:
     m = CITY_RE.search(title or "")
-    if m:
-        return m.group(1).strip()
-    return "Other"
+    return m.group(1).strip() if m else "Other"
 
 
 def resolve_wallet_input(raw_input: str) -> tuple[str, str, str]:
@@ -105,12 +110,17 @@ def resolve_wallet_input(raw_input: str) -> tuple[str, str, str]:
 
 
 # ======================== DATA API v2 (CURSOR-ONLY) ========================
-def fetch_v2_cursor(endpoint: str, base_params: dict[str, Any], max_pages: int = 30) -> list[dict]:
-    """Kéo dữ liệu chuẩn Polymarket Data API v2 (Cursor-only, không dùng v1/offset)."""
+def fetch_v2_cursor(
+    endpoint: str,
+    base_params: dict[str, Any],
+    max_pages: int = 30,
+) -> tuple[list[dict], str]:
+    """Kéo dữ liệu chuẩn Polymarket Data API v2 (Cursor-only), trả về (rows, error_msg)."""
     sess = get_session()
     params = dict(base_params)
     results: list[dict] = []
     seen_cursors: set[str] = set()
+    last_err = ""
 
     for _ in range(max_pages):
         resp = None
@@ -118,14 +128,20 @@ def fetch_v2_cursor(endpoint: str, base_params: dict[str, Any], max_pages: int =
             try:
                 resp = sess.get(f"{DATA_API}{endpoint}", params=params, timeout=15)
                 if resp.status_code == 429:
+                    last_err = "HTTP 429 (Rate limit)"
                     time.sleep(1.0 * (attempt + 1))
                     continue
-                resp.raise_for_status()
+                if not resp.ok:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                    return results, last_err
+                last_err = ""
                 break
-            except Exception:
+            except Exception as exc:
+                last_err = str(exc)[:160]
                 if attempt == 2:
-                    return results
+                    return results, last_err
                 time.sleep(0.6)
+
         if resp is None or not resp.ok:
             break
 
@@ -143,17 +159,23 @@ def fetch_v2_cursor(endpoint: str, base_params: dict[str, Any], max_pages: int =
         seen_cursors.add(nxt)
         params = dict(base_params)
         params["cursor"] = nxt
-    return results
+
+    return results, last_err
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_settled_weather_ledger(wallet: str, max_pos_pages: int = 12, max_act_pages: int = 12) -> pd.DataFrame:
+def fetch_settled_weather_ledger(
+    wallet: str,
+    max_pos_pages: int = 12,
+    max_act_pages: int = 15,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """
     Kéo toàn bộ vị thế đã tất toán từ /v2/positions (CLOSED, REDEEMABLE, REDEEMABLE_LOST, MERGEABLE)
-    kết hợp /v2/activity (TRADE) để lấy chính xác thời điểm vào lệnh đầu/cuối và vốn thực tế.
+    kết hợp /v2/activity (không ép tham số type để tránh HTTP 400, lọc BUY trong Python).
     """
     statuses = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE")
     raw_pos: list[dict] = []
+    pos_errors: dict[str, str] = {}
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         futs = {
@@ -168,49 +190,63 @@ def fetch_settled_weather_ledger(wallet: str, max_pos_pages: int = 12, max_act_p
         fut_act = pool.submit(
             fetch_v2_cursor,
             "/v2/activity",
-            {"user": wallet, "type": "TRADE", "limit": 500},
+            {"user": wallet, "limit": 500},
             max_act_pages,
         )
         for fut, st_name in futs.items():
-            for item in fut.result():
+            items, err = fut.result()
+            if err:
+                pos_errors[st_name] = err
+            for item in items:
                 item["_status"] = st_name
                 raw_pos.append(item)
-        raw_act = fut_act.result()
+        raw_act, act_err = fut_act.result()
 
-    # Gom thời điểm BUY & vốn BUY từ /v2/activity theo token_id
-    act_map: dict[str, dict[str, float]] = {}
+    # Gom thời điểm BUY & vốn BUY từ /v2/activity theo token_id và (condition_id, outcome)
+    act_by_tid: dict[str, dict[str, float]] = {}
+    act_by_co: dict[str, dict[str, float]] = {}
+    buy_events_cnt = 0
+
     for ev in raw_act:
-        side = str(ev.get("side") or ev.get("action") or "").upper()
-        if side != "BUY":
+        side = str(ev.get("side") or ev.get("action") or "").strip().upper()
+        ev_type = str(ev.get("type") or ev.get("activity_type") or "").strip().upper()
+        if side != "BUY" and ev_type != "BUY":
             continue
-        tid = str(ev.get("token_id") or ev.get("asset") or "").strip()
-        ts = to_epoch(ev.get("timestamp") or ev.get("created_at"))
-        usdc = sf(ev.get("usdc_amount") or ev.get("usdcSize") or ev.get("amount"))
-        if not tid or ts is None:
+        ts = to_epoch(ev.get("timestamp") or ev.get("created_at") or ev.get("match_time"))
+        if ts is None:
             continue
-        rec = act_map.get(tid)
-        if rec is None:
-            act_map[tid] = {"first_ts": ts, "last_ts": ts, "buy_usdc": usdc, "buy_cnt": 1.0}
-        else:
-            rec["first_ts"] = min(rec["first_ts"], ts)
-            rec["last_ts"] = max(rec["last_ts"], ts)
-            rec["buy_usdc"] += usdc
-            rec["buy_cnt"] += 1.0
+        buy_events_cnt += 1
+        tid = str(ev.get("token_id") or ev.get("asset") or ev.get("asset_id") or "").strip()
+        cid = str(ev.get("condition_id") or ev.get("conditionId") or "").strip()
+        out_l = str(ev.get("outcome") or "").strip().lower()
+        usdc = sf(ev.get("usdc_amount") or ev.get("usdc_size") or ev.get("usdcSize") or ev.get("amount"))
 
-    # Dedup theo token_id (ưu tiên trạng thái đã tất toán rõ ràng)
+        for store, key in ((act_by_tid, tid), (act_by_co, f"{cid}:{out_l}" if (cid and out_l) else "")):
+            if not key:
+                continue
+            rec = store.get(key)
+            if rec is None:
+                store[key] = {"first_ts": ts, "last_ts": ts, "buy_usdc": usdc, "buy_cnt": 1.0}
+            else:
+                rec["first_ts"] = min(rec["first_ts"], ts)
+                rec["last_ts"] = max(rec["last_ts"], ts)
+                rec["buy_usdc"] += usdc
+                rec["buy_cnt"] += 1.0
+
+    # Dedup theo token_id
     prio = {"CLOSED": 4, "REDEEMABLE": 3, "REDEEMABLE_LOST": 2, "MERGEABLE": 1}
     by_tid: dict[str, dict] = {}
     for p in raw_pos:
-        tid = str(p.get("token_id") or p.get("asset") or "").strip()
+        tid = str(p.get("token_id") or p.get("asset") or p.get("asset_id") or "").strip()
         if not tid:
             continue
         old = by_tid.get(tid)
         if old is None or prio.get(p["_status"], 0) > prio.get(old["_status"], 0):
             by_tid[tid] = p
 
-    # Phát hiện Hedge 2 đầu (cùng condition_id có >= 2 outcome vốn >= HEDGE_MIN_USDC)
     cid_outcomes: dict[str, set[str]] = {}
     rows: list[dict] = []
+    act_matched_cnt = 0
 
     for tid, p in by_tid.items():
         title = str(p.get("title") or p.get("question") or "").strip()
@@ -222,23 +258,23 @@ def fetch_settled_weather_ledger(wallet: str, max_pos_pages: int = 12, max_act_p
         if not (0.01 <= avg_p <= 0.99):
             continue
 
-        # Chuẩn Data API v2: total_pnl = realized_pnl + unrealized_pnl
         realized = sf(p.get("realized_pnl") or p.get("realizedPnl"))
         unrealized = sf(p.get("unrealized_pnl") or p.get("unrealizedPnl"))
         total_pnl = realized + unrealized
 
-        act = act_map.get(tid)
+        act = act_by_tid.get(tid) or act_by_co.get(f"{cid}:{outcome.lower()}")
+        if act is not None:
+            act_matched_cnt += 1
+
         pos_cost = sf(p.get("entry_cost_usdc") or p.get("total_cost_usdc") or p.get("initial_value"))
         act_cost = act["buy_usdc"] if act else 0.0
         true_cost = max(pos_cost, act_cost)
 
-        # Fallback khôi phục vốn nếu vị thế CLOSED cũ trả entry_cost_usdc = 0
         if true_cost <= 0.05:
             if total_pnl < -0.05:
                 true_cost = abs(total_pnl)
             elif total_pnl > 0.05 and avg_p < 0.99:
                 true_cost = total_pnl * avg_p / (1.0 - avg_p)
-
         if true_cost <= 0.10:
             continue
 
@@ -269,6 +305,7 @@ def fetch_settled_weather_ledger(wallet: str, max_pos_pages: int = 12, max_act_p
             "city": extract_city(title),
             "outcome": outcome,
             "status": p["_status"],
+            "has_act_ts": int(act is not None),
             "entry_ts": float(entry_ts),
             "last_ts": float(last_ts),
             "entry_time_vn": dt_vn.strftime("%Y-%m-%d %H:%M"),
@@ -280,39 +317,50 @@ def fetch_settled_weather_ledger(wallet: str, max_pos_pages: int = 12, max_act_p
             "is_win": int(total_pnl > 0.0),
         })
 
+    diag = {
+        "raw_pos_cnt": len(raw_pos),
+        "raw_act_cnt": len(raw_act),
+        "buy_events_cnt": buy_events_cnt,
+        "act_matched_cnt": act_matched_cnt,
+        "act_err": act_err,
+        "pos_errors": pos_errors,
+    }
     if not rows:
-        return pd.DataFrame()
+        return pd.DataFrame(), diag
 
     df = pd.DataFrame(rows)
     df["is_hedged"] = df["condition_id"].apply(lambda c: int(bool(c) and len(cid_outcomes.get(c, set())) >= 2))
     df = df.sort_values("entry_ts").reset_index(drop=True)
-    return df
+    return df, diag
 
 
 # ======================== CLOB PRICE HISTORY FETCHER ========================
-def _pick_price_at(history: list[dict], target_ts: float, max_gap_sec: float = 7200.0) -> float | None:
-    """Lấy giá Mid/Last-trade gần target_ts nhất (chấp nhận độ lệch tối đa 2h)."""
-    if not history:
-        return None
-    pts = []
-    for h in history:
-        t = to_epoch(h.get("t"))
-        p = sf(h.get("p"), -1.0)
-        if t is not None and 0.0 <= p <= 1.0:
-            pts.append((t, p))
+def _pick_price_at(
+    pts: list[tuple[float, float]],
+    target_ts: float,
+    max_back_sec: float = 6 * 3600.0,
+    max_fwd_sec: float = 3 * 3600.0,
+) -> float | None:
+    """
+    Ưu tiên lấy giá giao dịch gần nhất TRƯỚC HOẶC TẠI target_ts (forward-fill tối đa 6h).
+    Nếu không có điểm trước đó, lấy điểm gần nhất sau target_ts trong vòng 3h.
+    """
     if not pts:
         return None
-    pts.sort(key=lambda x: x[0])
+    last_before: tuple[float, float] | None = None
+    first_after: tuple[float, float] | None = None
 
-    best_p = None
-    best_gap = float("inf")
     for t, p in pts:
-        gap = abs(t - target_ts)
-        if gap < best_gap:
-            best_gap = gap
-            best_p = p
-    if best_gap <= max_gap_sec:
-        return best_p
+        if t <= target_ts:
+            last_before = (t, p)
+        else:
+            first_after = (t, p)
+            break
+
+    if last_before is not None and (target_ts - last_before[0]) <= max_back_sec:
+        return last_before[1]
+    if first_after is not None and (first_after[0] - target_ts) <= max_fwd_sec:
+        return first_after[1]
     return None
 
 
@@ -323,17 +371,23 @@ def fetch_single_token_delayed_prices(
 ) -> dict[str, Any]:
     sess = get_session()
     max_h = max(horizons)
-    start_ts = int(base_ts - 3600)
-    end_ts = int(base_ts + (max_h + 2) * 3600)
+    start_ts = int(base_ts - 6 * 3600)
+    end_ts = int(base_ts + (max_h + 4) * 3600)
 
     hist: list[dict] = []
-    for params in (
-        {"market": token_id, "startTs": start_ts, "endTs": end_ts, "fidelity": 30},
+    status_tag = "EMPTY"
+
+    param_variants = (
         {"market": token_id, "interval": "max", "fidelity": 60},
-    ):
+        {"market": token_id, "interval": "max"},
+        {"market": token_id, "startTs": start_ts, "endTs": end_ts, "fidelity": 60},
+    )
+
+    for params in param_variants:
         for attempt in range(2):
             try:
-                r = sess.get(f"{CLOB_API}/prices-history", params=params, timeout=10)
+                r = sess.get(f"{CLOB_API}/prices-history", params=params, timeout=12)
+                status_tag = f"HTTP_{r.status_code}"
                 if r.status_code == 429:
                     time.sleep(0.8 * (attempt + 1))
                     continue
@@ -341,14 +395,29 @@ def fetch_single_token_delayed_prices(
                     d = r.json() or {}
                     hist = d.get("history") or []
                 break
-            except Exception:
+            except Exception as exc:
+                status_tag = f"ERR_{type(exc).__name__}"
                 time.sleep(0.4)
         if hist:
             break
 
-    out: dict[str, Any] = {"token_id": token_id, "hist_pts": len(hist)}
+    pts: list[tuple[float, float]] = []
+    for h in hist:
+        t = to_epoch(h.get("t"))
+        p = sf(h.get("p"), -1.0)
+        if t is not None and 0.0 <= p <= 1.0:
+            pts.append((t, p))
+    pts.sort(key=lambda x: x[0])
+
+    out: dict[str, Any] = {
+        "token_id": token_id,
+        "clob_status": status_tag,
+        "hist_pts": len(pts),
+        "hist_min_ts": pts[0][0] if pts else np.nan,
+        "hist_max_ts": pts[-1][0] if pts else np.nan,
+    }
     for h in horizons:
-        out[f"p_{h}h"] = _pick_price_at(hist, base_ts + h * 3600.0)
+        out[f"p_{h}h"] = _pick_price_at(pts, base_ts + h * 3600.0)
     return out
 
 
@@ -369,7 +438,6 @@ def calc_group_metrics(
     p_exec = np.clip(p_mid + spread_c / 100.0, 0.01, 0.995)
     win = df["is_win"].values.astype(float)
 
-    # Đơn vị Fixed 1 Share (cost = p_exec) để khớp cơ chế Fixed Shares và không bị méo theo size ví gốc
     fee = (WEATHER_FEE_RATE * p_exec * (1.0 - p_exec)) if use_taker_fee else np.zeros_like(p_exec)
     pnl_raw = np.where(win == 1.0, 1.0 - p_mid, -p_mid)
     pnl_net = np.where(win == 1.0, 1.0 - p_exec - fee, -p_exec - fee)
@@ -384,11 +452,9 @@ def calc_group_metrics(
     raw_roi = pnl_raw.sum() / vol_mid * 100.0
     net_roi = pnl_net.sum() / vol_net * 100.0
 
-    # Z-score dưới giả thuyết giá p_mid là fair
     var_net = np.sum(p_mid * (1.0 - p_mid))
     z_net = pnl_net.sum() / math.sqrt(var_net) if var_net > 0 else 0.0
 
-    # (a) Thời gian: IS (T9-T11) vs OOS (T12), fallback 70/30 nếu chỉ có 1 tháng
     is_mask = (df["month"] < "2026-12").values
     oos_mask = (df["month"] >= "2026-12").values
     if is_mask.sum() >= 5 and oos_mask.sum() >= 5:
@@ -401,7 +467,6 @@ def calc_group_metrics(
         oos_roi = pnl_net[sp:].sum() / p_exec[sp:].sum() * 100.0 if sp < n else float("nan")
         time_lbl = f"{is_roi:+.1f}% / {oos_roi:+.1f}%" if not math.isnan(oos_roi) else f"{is_roi:+.1f}% / —"
 
-    # (b) Độ tập trung: LOGO (bỏ TP lãi nhất) & Ex-Top 5 / Ex-Bot 3 đối xứng
     df["_pnl_net"] = pnl_net
     df["_vol_net"] = p_exec
     c_pnl = df.groupby("city")["_pnl_net"].sum()
@@ -422,7 +487,6 @@ def calc_group_metrics(
         if n > 4 else float("nan")
     )
 
-    # (d) Bootstrap 95% CI & Empirical MaxDD (đơn vị 1 share)
     rng = np.random.default_rng(42)
     idx = rng.integers(0, n, size=(n_boot, n))
     bp = pnl_net[idx].sum(axis=1)
@@ -455,7 +519,6 @@ def calc_group_metrics(
         "_oos_roi": oos_roi,
         "_pnl_arr": pnl_net,
         "_vol_arr": p_exec,
-        "_win_arr": win,
     }
 
 
@@ -479,7 +542,7 @@ def perm_test_two_groups(a_pnl: np.ndarray, a_vol: np.ndarray, b_pnl: np.ndarray
 
 # ======================== UI & MAIN FLOW ========================
 if "audit_df" not in st.session_state:
-    st.session_state.update({"audit_df": None, "wallet_lbl": "", "run_ts": ""})
+    st.session_state.update({"audit_df": None, "diag": {}, "wallet_lbl": "", "run_ts": ""})
 
 with st.sidebar:
     st.header("🔬 Cấu hình Kiểm định Độ trễ")
@@ -488,7 +551,6 @@ with st.sidebar:
         "Mốc tính độ trễ (+2h / +5h / +9h)",
         ["Lần mua ĐẦU (entry_time)", "Lần mua CUỐI (last_buy_time)"],
         index=0,
-        help="Khóa cứng 3 mốc +2h (lúc thức), +5h (trung bình), +9h (sau giấc ngủ) để tránh p-hacking.",
     )
     scope_mode = st.radio(
         "Tập mẫu kiểm định",
@@ -498,18 +560,16 @@ with st.sidebar:
         ],
         index=0,
     )
-    st.divider()
-    spread_c = st.slider(
-        "Haircut Spread bổ sung trên Mid-price (¢)",
-        min_value=0.0,
-        max_value=3.0,
-        value=1.0,
-        step=0.5,
-        help="CLOB /prices-history trả về giá Mid/Last-trade. Cộng thêm 1.0–1.5¢ để mô phỏng ma sát Ask thực tế.",
+    only_act_ts = st.checkbox(
+        "Chỉ tính kèo có giờ mua thật từ /v2/activity",
+        value=True,
+        help="Loại các kèo cũ không còn trong cửa sổ activity (vốn bị rơi về giờ Redeem sau khi kèo đã đóng).",
     )
+    st.divider()
+    spread_c = st.slider("Haircut Spread trên Mid-price (¢)", 0.0, 3.0, 1.0, 0.5)
     use_taker_fee = st.checkbox("Trừ phí Taker Weather 1%·p(1-p)", value=True)
-    workers = st.slider("Luồng kéo CLOB song song", 4, 16, 10, 2)
-    max_pages = st.slider("Số trang API v2 tối đa (×500)", 4, 20, 12, 2)
+    workers = st.slider("Luồng kéo CLOB song song", 4, 16, 8, 2)
+    max_pages = st.slider("Số trang API v2 tối đa (×500)", 4, 25, 15, 1)
 
 st.title("🔬 Weather Delay & Adverse Selection Auditor")
 st.caption(
@@ -524,13 +584,12 @@ if run_btn:
     if err:
         st.error(err)
     else:
-        with st.spinner(f"Bước 1/2: Đang kéo sổ cái Weather đã tất toán của {lbl} qua Data API v2..."):
-            ledger = fetch_settled_weather_ledger(addr, max_pos_pages=max_pages, max_act_pages=max_pages)
+        with st.spinner(f"Bước 1/2: Đang kéo sổ cái Weather & Activity của {lbl} qua Data API v2..."):
+            ledger, diag = fetch_settled_weather_ledger(addr, max_pos_pages=max_pages, max_act_pages=max_pages)
 
         if ledger.empty:
             st.warning("Không tìm thấy vị thế Weather đã tất toán nào.")
         else:
-            # Lọc đúng khung cơ chế: Weather Yes, không Hedge, dải 45-80%
             base = ledger[
                 (ledger["outcome"].str.lower() == "yes")
                 & (ledger["is_hedged"] == 0)
@@ -570,17 +629,45 @@ if run_btn:
                 for h in DELAY_HORIZONS:
                     merged[f"diff_{h}h_c"] = (merged[f"p_{h}h"] - merged["avg_price"]) * 100.0
 
+                diag["clob_status_counts"] = dict(Counter(merged["clob_status"].fillna("NA")))
+                diag["hist_nonempty"] = int((merged["hist_pts"].fillna(0) > 0).sum())
+                diag["base_act_matched"] = int(merged["has_act_ts"].sum())
+
                 st.session_state["audit_df"] = merged
+                st.session_state["diag"] = diag
                 st.session_state["wallet_lbl"] = f"{lbl} ({addr[:6]}...{addr[-4:]})"
                 st.session_state["run_ts"] = datetime.now(VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
 
 df_all = st.session_state["audit_df"]
+diag = st.session_state["diag"]
+
 if df_all is not None and not df_all.empty:
-    work = df_all[df_all["shares"] >= 120.0].copy() if "120sh" in scope_mode else df_all.copy()
+    work = df_all.copy()
+    if only_act_ts:
+        work = work[work["has_act_ts"] == 1].copy()
+    if "120sh" in scope_mode:
+        work = work[work["shares"] >= 120.0].copy()
+
     st.success(
         f"🕒 {st.session_state['run_ts']} • Ví: **{st.session_state['wallet_lbl']}** • "
-        f"Tập đang xem: **{len(work)} kèo** (IS T9–T11: {(work['month'] < '2026-12').sum()} | OOS T12: {(work['month'] >= '2026-12').sum()})"
+        f"Tập đang xem: **{len(work)} / {len(df_all)} kèo** "
+        f"(IS T9–T11: {(work['month'] < '2026-12').sum()} | OOS T12: {(work['month'] >= '2026-12').sum()})"
     )
+
+    # Khung chẩn đoán API (tự mở nếu độ phủ bằng 0 để không bao giờ bị mù lỗi)
+    cov_5h_all = int(work["p_5h"].notna().sum()) if len(work) else 0
+    with st.expander("🩺 Chẩn đoán API & Độ phủ dữ liệu CLOB", expanded=(cov_5h_all == 0)):
+        st.write(
+            f"- `/v2/positions`: `{diag.get('raw_pos_cnt', 0)}` dòng | Lỗi: `{diag.get('pos_errors') or 'Không'}`\n"
+            f"- `/v2/activity`: `{diag.get('raw_act_cnt', 0)}` dòng (`{diag.get('buy_events_cnt', 0)}` lệnh BUY) | "
+            f"Khớp giờ mua thật: **`{diag.get('base_act_matched', 0)} / {len(df_all)}`** kèo | Lỗi: `{diag.get('act_err') or 'Không'}`\n"
+            f"- CLOB `/prices-history`: `{diag.get('clob_status_counts', {})}` | "
+            f"Số kèo có lịch sử giá (`hist_pts > 0`): **`{diag.get('hist_nonempty', 0)} / {len(df_all)}`**"
+        )
+        samp = df_all.tail(3)[["token_id", "title", "has_act_ts", "entry_time_vn", "clob_status", "hist_pts", "hist_min_ts", "hist_max_ts", "p_5h"]].copy()
+        samp["hist_min_vn"] = samp["hist_min_ts"].apply(lambda x: fmt_ts_vn(None if pd.isna(x) else float(x)))
+        samp["hist_max_vn"] = samp["hist_max_ts"].apply(lambda x: fmt_ts_vn(None if pd.isna(x) else float(x)))
+        st.dataframe(samp[["title", "has_act_ts", "entry_time_vn", "clob_status", "hist_pts", "hist_min_vn", "hist_max_vn", "p_5h"]], use_container_width=True, hide_index=True)
 
     # ---- BẢNG 1: TỔNG QUAN 3 MỐC ĐỘ TRỄ (+2h / +5h / +9h) ----
     st.subheader("1. So sánh Tổng quan 3 mốc độ trễ: Giá GIẢM (< 0¢) vs Giá GIỮ/TĂNG (>= 0¢)")
@@ -613,7 +700,10 @@ if df_all is not None and not df_all.empty:
                 "Boot P(>0) & 95% CI": md["Boot P(>0)"],
                 "p-perm (Tăng vs Giảm)": f"{p_perm:.4f}" if not math.isnan(p_perm) else "—",
             })
-    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+    if summary_rows:
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+    else:
+        st.warning("Chưa có kèo nào khớp được giá lịch sử từ CLOB — hãy xem khung **🩺 Chẩn đoán API** ngay phía trên.")
 
     # ---- BẢNG 2: CHI TIẾT 4 TRỤC CHỐNG OVERFIT THEO TỪNG DẢI BIẾN ĐỘNG ----
     st.subheader("2. Chi tiết 4 trục chống Overfit theo Dải biến động giá")
@@ -664,12 +754,15 @@ if df_all is not None and not df_all.empty:
             "Boot P(>0) & 95% CI": md["Boot P(>0)"],
             "MDD (sh)": md["MDD (sh)"],
         })
-    det_df = pd.DataFrame(det_rows)
-    st.dataframe(det_df, use_container_width=True, hide_index=True)
 
-    # ---- KẾT LUẬN TỰ ĐỘNG THEO NGUYÊN TẮC GÁNH NẶNG CHỨNG MINH ----
+    if det_rows:
+        st.dataframe(pd.DataFrame(det_rows), use_container_width=True, hide_index=True)
+
+    # ---- KẾT LUẬN TỰ ĐỘNG ----
     m_drop = calc_group_metrics(vh[vh[d_col] < 0.0], p_col, spread_c, use_taker_fee, n_boot=2000)
-    if m_drop["N"] >= 30 and m_drop["Net ROI%"] < 0 and m_drop["_is_roi"] < 0 and m_drop["_oos_roi"] < 0 and m_drop["Z-score"] <= -1.65:
+    if len(vh) == 0 or m_drop["N"] == 0:
+        st.warning(f"⚠️ **Mốc +{sel_h}h:** Chưa có dữ liệu giá lịch sử CLOB để kết luận (hãy kiểm tra khung Chẩn đoán API phía trên).")
+    elif m_drop["N"] >= 30 and m_drop["Net ROI%"] < 0 and m_drop["_is_roi"] < 0 and m_drop["_oos_roi"] < 0 and m_drop["Z-score"] <= -1.65:
         st.error(
             f"🛑 **KẾT LUẬN (Mốc +{sel_h}h): ĐẠT CHUẨN CHẶN** — Nhóm Giá Giảm âm đồng nhất cả IS lẫn OOS T12 "
             f"(N={m_drop['N']}, Net ROI={m_drop['Net ROI%']:+.2f}%, Z={m_drop['Z-score']:+.2f})."
@@ -677,7 +770,7 @@ if df_all is not None and not df_all.empty:
     elif m_drop["N"] >= 20 and m_drop["Net ROI%"] < 0:
         st.warning(
             f"⚠️ **KẾT LUẬN (Mốc +{sel_h}h): CHƯA ĐỦ MẪU / CHỈ PAPER-TRACK** — Nhóm Giá Giảm đang âm nhẹ "
-            f"(N={m_drop['N']}, Net ROI={m_drop['Net ROI%']:+.2f}%, Z={m_drop['Z-score']:+.2f}), nhưng chưa vượt ngưỡng bác bỏ đồng nhất IS/OOS. Giữ nguyên trạng thái BẢO THỦ."
+            f"(N={m_drop['N']}, Net ROI={m_drop['Net ROI%']:+.2f}%, Z={m_drop['Z-score']:+.2f}), chưa vượt ngưỡng bác bỏ đồng nhất IS/OOS. Giữ nguyên trạng thái BẢO THỦ."
         )
     else:
         st.info(
@@ -685,7 +778,6 @@ if df_all is not None and not df_all.empty:
             f"(N={m_drop['N']}, Net ROI={m_drop.get('Net ROI%', 0):+.2f}%, Z={m_drop.get('Z-score', 0):+.2f}). Không cần thêm bộ lọc chặn giá giảm."
         )
 
-    # ---- XUẤT CSV ----
     csv_bytes = work.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
         "📥 Tải toàn bộ dữ liệu kiểm định (.csv)",
